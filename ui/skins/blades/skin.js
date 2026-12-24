@@ -3,7 +3,7 @@
 (() => {
   const vh = n => `${(n / 10.8).toFixed(3)}vh`;
   const PITCH = 69, LEFT = 73, RIGHT = 118, EDGE = 20, WIDE = 190; // blade distance, outer margins, room for shadows
-  const COLORS = { home: "#50fa45", pc: "#ffa629", ps2: "#45a8ff", system: "#a98dff" };
+  const COLORS = { home: "#50fa45", pc: "#ffa629", ps1: "#c9ced2", ps2: "#45a8ff", ps3: "#f2d13c", n64: "#ff5a4a", switch: "#ff3b52", system: "#a98dff" };
   const L = y => EDGE + 176 * (y / 1080) * (1 - y / 1080); // the bulge every edge follows
   const line = (off, from, to) => {
     const p = [];

@@ -1,5 +1,6 @@
 //! The menus behind a game: rows with values, drawn by the interface and changed one at a time.
 use crate::store::Store;
+use crate::console::{self, ini_get, ini_put};
 use crate::{Game, Platform, online, run, saves, steam};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -9,20 +10,20 @@ type Res = io::Result<Value>;
 fn err<T>(t: impl Into<String>) -> io::Result<T> {
     Err(io::Error::other(t.into()))
 }
-fn choice(key: &str, label: &str, value: &str, options: &[(&str, &str)], help: &str) -> Value {
+pub fn choice(key: &str, label: &str, value: &str, options: &[(&str, &str)], help: &str) -> Value {
     json!({ "kind": "choice", "key": key, "label": label, "value": value, "options": options, "help": help })
 }
-fn text(key: &str, label: &str, value: &str, help: &str) -> Value {
+pub fn text(key: &str, label: &str, value: &str, help: &str) -> Value {
     json!({ "kind": "text", "key": key, "label": label, "value": value, "help": help })
 }
-fn action(key: &str, label: &str, help: &str) -> Value {
+pub fn action(key: &str, label: &str, help: &str) -> Value {
     json!({ "kind": "action", "key": key, "label": label, "help": help })
 }
 /// Asks before it is done.
-fn careful(key: &str, label: &str, help: &str) -> Value {
+pub fn careful(key: &str, label: &str, help: &str) -> Value {
     json!({ "kind": "action", "key": key, "label": label, "help": help, "confirm": true })
 }
-fn open(sheet: &str, label: &str, help: &str) -> Value {
+pub fn open(sheet: &str, label: &str, help: &str) -> Value {
     json!({ "kind": "open", "sheet": sheet, "label": label, "help": help })
 }
 /// mode: dir, exe or image.
@@ -33,10 +34,11 @@ fn file(key: &str, label: &str, value: &str, mode: &str, from: &Path, help: &str
 pub fn show(store: &Store, sheet: &str, game: Option<&Game>) -> Res {
     match (sheet, game) {
         ("settings", Some(g)) if g.platform == Platform::Pc => pc_settings(store, g),
-        ("settings", Some(g)) => ps2_settings(store, Some(g)),
-        ("ps2", _) => ps2_settings(store, None),
+        ("settings", Some(g)) => emulator_settings(store, g.platform, Some(g).filter(|_| console::own_settings(g.platform))),
+        ("platforms", _) => Ok(platforms(store)),
         ("data", Some(g)) if g.platform == Platform::Pc => pc_data(store, g),
-        ("data", Some(g)) => ps2_data(store, g),
+        ("data", Some(g)) if g.platform == Platform::Ps2 => ps2_data(store, g),
+        ("data", Some(g)) => console_data(g),
         ("cover", Some(g)) => cover(store, g),
         ("covers", Some(g)) => covers(store, g, &store.meta(&g.id).title.unwrap_or(g.title.clone())),
         ("steam", _) => Ok(steam_sheet(store)),
@@ -44,17 +46,22 @@ pub fn show(store: &Store, sheet: &str, game: Option<&Game>) -> Res {
         ("add", _) => Ok(add(store)),
         ("saves", _) => saves_sheet(),
         ("saves-in", _) => err("choose a file first"),
-        _ => err("no such menu"),
+        (s, _) => match (s.strip_prefix("import-").and_then(Platform::from_key), Platform::from_key(s)) {
+            (Some(p), _) => Ok(imports(store, p)),
+            (_, Some(p)) if p != Platform::Pc => emulator_settings(store, p, None),
+            _ => err("no such menu"),
+        },
     }
 }
 
 pub fn set(store: &Store, sheet: &str, game: Option<&Game>, key: &str, value: &str) -> Res {
     let note = match (sheet, game) {
         ("settings", Some(g)) if g.platform == Platform::Pc => set_pc(store, g, key, value)?,
-        ("settings", Some(g)) => set_ps2(store, Some(g), key, value)?,
-        ("ps2", _) => set_ps2(store, None, key, value)?,
+        ("settings", Some(g)) => set_emulator(store, g.platform, Some(g).filter(|_| console::own_settings(g.platform)), key, value)?,
+        ("platforms", _) => set_platform(store, key, value)?,
         ("data", Some(g)) if g.platform == Platform::Pc => do_pc_data(store, g, key)?,
-        ("data", Some(g)) => do_ps2_data(store, g, key, value)?,
+        ("data", Some(g)) if g.platform == Platform::Ps2 => do_ps2_data(store, g, key, value)?,
+        ("data", Some(g)) => do_console_data(store, g, key)?,
         ("cover", Some(g)) => set_cover(store, g, key, value)?,
         ("covers", Some(g)) if key == "search" => return Ok(json!({ "note": "", "sheet": covers(store, g, value)? })),
         ("covers", Some(g)) if key == "found" => {
@@ -88,7 +95,11 @@ pub fn set(store: &Store, sheet: &str, game: Option<&Game>, key: &str, value: &s
             let id = store.add(key, Path::new(value))?;
             return Ok(json!({ "note": if id.is_some() { "Added" } else { "Folder added: its games appear in a moment" }, "added": id, "sheet": add(store) }));
         }
-        _ => return err("no such menu"),
+        (s, _) => match (s.strip_prefix("import-").and_then(Platform::from_key), Platform::from_key(s)) {
+            (Some(p), _) => console::import(store, p, key, Path::new(value))?,
+            (_, Some(p)) if p != Platform::Pc => set_emulator(store, p, None, key, value)?,
+            _ => return err("no such menu"),
+        },
     };
     Ok(json!({ "note": note, "sheet": show(store, sheet, game)? }))
 }
@@ -246,13 +257,14 @@ fn log(store: &Store, g: &Game) -> Res {
 // ---- covers and adding
 fn cover(store: &Store, g: &Game) -> Res {
     let m = store.meta(&g.id);
-    let tag = match m.tag.unwrap_or(g.platform) { Platform::Pc => "pc", Platform::Ps2 => "ps2" };
+    let tag = m.tag.unwrap_or(g.platform).key();
+    let cases = Platform::ALL.map(|p| (p.key(), p.name()));
     let pictures = home().join("Pictures");
     let mut rows = vec![
         open("covers", "Find a cover online", "Shows covers of games with a similar name"),
         file("file", "Choose a picture", "", "image", if pictures.is_dir() { &pictures } else { Path::new("/home") }, "JPEG, PNG or WebP; upright pictures fit best"),
-        choice("tag", "Case", tag, &[("pc", "PC"), ("ps2", "PlayStation 2")], "The kind of case and the name on its top"),
-        choice("band", "Name on top of the case", if m.whole.unwrap_or(g.platform == Platform::Ps2 && !m.own_cover) { "" } else { "1" }, &[("1", "Drawn by Korogame"), ("", "Already in the picture")], ""),
+        choice("tag", "Case", tag, &cases, "The kind of case and the name on its top"),
+        choice("band", "Name on top of the case", if m.whole.unwrap_or(g.platform != Platform::Pc && !m.own_cover) { "" } else { "1" }, &[("1", "Drawn by Korogame"), ("", "Already in the picture")], ""),
         text("title", "Title", m.title.as_ref().unwrap_or(&g.title), ""),
         text("year", "Year", &m.year.or(g.year).map(|y| y.to_string()).unwrap_or_default(), "For sorting by decade"),
         action("online", "Back to the automatic cover", "Replaces your own picture"),
@@ -262,7 +274,7 @@ fn cover(store: &Store, g: &Game) -> Res {
 }
 fn covers(store: &Store, g: &Game, name: &str) -> Res {
     let m = store.meta(&g.id);
-    let found = online::search(store, name, m.tag.unwrap_or(g.platform) == Platform::Ps2);
+    let found = online::search(store, name, m.tag.unwrap_or(g.platform));
     let mut rows = vec![text("search", "Name", name, "Change the name to find other covers")];
     rows.extend(online::as_json(&found));
     let line = match found.len() { 0 => "Nothing found: try a shorter name, or check the connection".into(), 1 => "1 cover".into(), n => format!("{n} covers, the closest names first") };
@@ -371,7 +383,7 @@ fn set_cover(store: &Store, g: &Game, key: &str, value: &str) -> io::Result<Stri
     }
     let mut m = store.meta(&g.id);
     match key {
-        "tag" => m.tag = Some(if value == "ps2" { Platform::Ps2 } else { Platform::Pc }).filter(|t| *t != g.platform),
+        "tag" => m.tag = Platform::from_key(value).filter(|t| *t != g.platform),
         "band" => m.whole = Some(value.is_empty()),
         "title" => m.title = (!value.trim().is_empty()).then(|| value.trim().to_string()),
         "year" => m.year = match value.trim() { "" => None, y => Some(y.parse().ok().filter(|y| (1970..2100).contains(y)).ok_or_else(|| io::Error::other("a year has four digits"))?) },
@@ -405,7 +417,11 @@ fn add(store: &Store) -> Value {
     json!({ "title": "Add a game", "lines": ["Nothing is copied or moved: Korogame only remembers where the game is"], "rows": [
         file("pc", "PC game: its folder", "", "dir", &from, "For portable and already installed games; Korogame finds the program"),
         file("exe", "PC game: its program (.exe)", "", "exe", &from, "When the folder alone does not work"),
+        file("ps1", "PlayStation: a folder with discs", "", "dir", &from, "BIN with CUE, CHD, PBP and the like, also in folders below it"),
         file("ps2", "PlayStation 2: a folder with discs", "", "dir", &from, "ISO, CHD, CSO and the like, also in folders below it"),
+        file("ps3", "PlayStation 3: a folder with games", "", "dir", &from, "Folders with PS3_GAME, or decrypted ISO files"),
+        file("n64", "Nintendo 64: a folder with games", "", "dir", &from, "Z64, N64 and V64 files, not packed"),
+        file("switch", "Nintendo Switch: a folder with games", "", "dir", &from, "XCI and NSP files. Import your console's keys first, so that Eden can read their names"),
         file("steam", "Steam library", "", "dir", &from, "The folder that contains steamapps"),
     ] })
 }
@@ -419,6 +435,12 @@ pub fn browse(mode: &str, dir: &str) -> Res {
     let kinds: &[&str] = match mode {
         "exe" => &["exe"],
         "zip" => &["zip"],
+        "bios" => &["bin", "rom", "rom0"],
+        "pup" => &["pup"],
+        "pkg" => &["pkg"],
+        "rap" => &["rap"],
+        "keys" => &["keys", "txt"],
+        "nsp" => &["nsp"],
         "image" => &["jpg", "jpeg", "png", "webp"],
         _ => &[],
     };
@@ -442,8 +464,7 @@ pub fn browse(mode: &str, dir: &str) -> Res {
 }
 
 // ---- PS2
-const SAME: (&str, &str) = ("-", "As in all PS2 games");
-const PS2: [(&str, &str, &[(&str, &str)], &str); 13] = [
+const PS2: [console::Setting; 13] = [
     ("EmuCore/GS/upscale_multiplier", "Resolution", &[("1", "PS2 (480p)"), ("2", "2x (720p)"), ("3", "3x (1080p)"), ("4", "4x (1440p)"), ("6", "6x (4K)"), ("8", "8x (5K)")], ""),
     ("EmuCore/GS/AspectRatio", "Picture shape", &[("Auto 4:3/3:2", "Automatic"), ("4:3", "4:3"), ("16:9", "16:9"), ("Stretch", "Fill the screen")], ""),
     ("EmuCore/EnableWideScreenPatches", "Widescreen patches", &[("false", "Off"), ("true", "On")], "Real 16:9 instead of a stretched picture, where a patch exists"),
@@ -458,82 +479,127 @@ const PS2: [(&str, &str, &[(&str, &str)], &str); 13] = [
     ("EmuCore/Speedhacks/EECycleRate", "PS2 processor speed", &[("-2", "60%"), ("-1", "75%"), ("0", "Normal"), ("1", "130%"), ("2", "180%")], "More can help games that were slow on the console"),
     ("EmuCore/EnableCheats", "Cheats", &[("false", "Off"), ("true", "On")], "Uses the files in the cheats folder"),
 ];
-fn split(key: &str) -> (&str, &str) {
-    key.rsplit_once('/').unwrap_or(("", key))
-}
 fn ps2_dir(store: &Store) -> PathBuf {
     store.data.join("pcsx2/PCSX2")
 }
-fn ps2_file(store: &Store, g: Option<&Game>) -> io::Result<PathBuf> {
-    Ok(match g {
-        None => ps2_dir(store).join("inis/PCSX2.ini"),
-        Some(g) => match &g.crc {
-            Some(crc) => ps2_dir(store).join("gamesettings").join(format!("{}_{crc}.ini", g.id.trim_start_matches("ps2-"))),
-            None => return err("Korogame is still reading this disc: try again in a moment"),
-        },
-    })
+fn table(p: Platform) -> &'static [console::Setting] {
+    if p == Platform::Ps2 { &PS2 } else { console::settings(p) }
 }
-fn ps2_settings(store: &Store, g: Option<&Game>) -> Res {
-    let ini = fs::read_to_string(ps2_file(store, g)?).unwrap_or_default();
+fn emulator_settings(store: &Store, p: Platform, g: Option<&Game>) -> Res {
+    let engine = console::of(p).map_or("", |c| c.engine);
+    let ini = fs::read_to_string(console::settings_file(store, p, g)?).unwrap_or_default();
     if g.is_none() && ini.is_empty() {
-        return err("start a PS2 game once: PCSX2 then makes its settings");
+        return err(format!("start a {} game once: {engine} then makes its settings", p.name()));
     }
     let mut rows = vec![];
     if g.is_some() {
-        rows.push(open("ps2", "Settings for all PS2 games", ""));
+        rows.push(open(p.key(), &format!("Settings for all {} games", p.name()), ""));
     }
-    for (key, label, options, help) in PS2 {
-        let (section, name) = split(key);
-        let now = get(&ini, section, name);
+    let same = format!("As in all {} games", p.name());
+    for (key, label, options, help) in table(p) {
+        let now = console::get(p, &ini, key);
         let mut o = options.to_vec();
         if g.is_some() {
-            o.insert(0, SAME);
+            o.insert(0, ("-", &same));
         }
-        // A value set elsewhere, which this list does not have.
-        let value = now.as_deref().unwrap_or(if g.is_some() { "-" } else { "" }).to_string();
+        let value = now.unwrap_or(if g.is_some() { "-" } else { "" }.into());
+        // "4.0" and "TRUE" are the same as in the list; other values were set elsewhere.
         let value = if value.parse::<f32>().is_ok_and(|v| v.fract() == 0.0) { value.parse::<f32>().unwrap().to_string() } else { value };
+        let value = o.iter().find(|x| x.0.eq_ignore_ascii_case(&value)).map_or(value.clone(), |x| x.0.to_string());
         if !o.iter().any(|x| x.0 == value) {
-            o.push((&value, if value.is_empty() { "PCSX2's own" } else { &value }));
+            o.push((&value, if value.is_empty() { "The emulator's own" } else { &value }));
         }
         rows.push(choice(key, label, &value, &o, help));
     }
-    if g.is_none() {
+    if g.is_some() {
+        rows.push(careful("reset", "Forget this game's settings", "The file is kept with the ending .old"));
+    } else if p == Platform::Ps2 {
         let bios: Vec<String> = names(&ps2_dir(store).join("bios")).into_iter().filter(|n| fs::metadata(ps2_dir(store).join("bios").join(n)).is_ok_and(|m| m.len() >= 4 << 20)).collect();
         let mut o: Vec<(&str, &str)> = vec![("", "The first one found")];
         o.extend(bios.iter().map(|b| (b.as_str(), b.as_str())));
-        rows.push(choice("Filenames/BIOS", "BIOS", get(&ini, "Filenames", "BIOS").as_deref().unwrap_or(""), &o, "From your own console"));
-    } else {
-        rows.push(careful("reset", "Forget this game's settings", "The file is kept with the ending .old"));
+        rows.push(choice("Filenames/BIOS", "BIOS", ini_get(&ini, "Filenames", "BIOS").as_deref().unwrap_or(""), &o, "From your own console"));
     }
-    Ok(json!({ "title": if g.is_some() { "PCSX2 settings for this game" } else { "PCSX2 settings for all games" }, "lines": ["Used from the next start of a game"], "rows": rows }))
+    if p != Platform::N64 && g.is_none() {
+        rows.push(open(&format!("import-{}", p.key()), "Import files", "What the emulator needs from your own console"));
+    }
+    Ok(json!({ "title": if g.is_some() { format!("{engine} settings for this game") } else { format!("{engine} settings for all games") }, "lines": ["Used from the next start of a game"], "rows": rows }))
 }
-fn set_ps2(store: &Store, g: Option<&Game>, key: &str, value: &str) -> io::Result<String> {
-    let path = ps2_file(store, g)?;
+fn set_emulator(store: &Store, p: Platform, g: Option<&Game>, key: &str, value: &str) -> io::Result<String> {
+    let path = console::settings_file(store, p, g)?;
     if key == "reset" && g.is_some() {
         if path.exists() {
-            fs::rename(&path, path.with_extension("ini.old"))?;
+            fs::rename(&path, path.with_added_extension("old"))?;
         }
         return Ok("This game uses the general settings".into());
     }
-    if !(PS2.iter().any(|p| p.0 == key) || key == "Filenames/BIOS" && g.is_none()) || value.contains(['\n', '\r']) {
+    if !(table(p).iter().any(|s| s.0 == key) || key == "Filenames/BIOS" && p == Platform::Ps2 && g.is_none()) || value.contains(['\n', '\r']) {
         return err("unknown setting");
     }
-    let (section, name) = split(key);
     let old = fs::read_to_string(&path).unwrap_or_default();
-    let new = put(&old, section, name, (value != "-").then_some(value));
+    let new = console::put(p, &old, key, (value != "-").then_some(value));
+    fs::create_dir_all(path.parent().unwrap())?;
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, new)?;
     fs::rename(tmp, path)?;
     Ok("Saved".into())
 }
+
+// ---- the other consoles
+fn imports(store: &Store, p: Platform) -> Value {
+    let from = [home().join("DATA/Downloads"), home().join("Downloads"), home()].into_iter().find(|d| d.is_dir()).unwrap_or_else(home);
+    let rows: Vec<Value> = console::needs(store, p).into_iter().map(|(key, label, mode, help, now)| file(key, label, now.as_deref().unwrap_or(""), mode, &from, help)).collect();
+    let line = match console::ready(store, p) {
+        _ if rows.is_empty() => format!("{} games need no other files", p.name()),
+        Ok(()) => "Everything that is needed is here".into(),
+        Err(e) => e.to_string(),
+    };
+    json!({ "title": format!("Files for {}", p.name()), "lines": [line, "Files are copied: the originals stay where they are"], "rows": rows })
+}
+fn platforms(store: &Store) -> Value {
+    let hidden = store.ui().hidden;
+    let rows: Vec<Value> = Platform::ALL.iter().map(|p| {
+        let n = store.games().iter().filter(|g| g.platform == *p).count();
+        choice(p.key(), p.name(), if hidden.contains(p) { "0" } else { "1" }, &[("1", "Shown"), ("0", "Hidden")], &format!("{n} games"))
+    }).collect();
+    json!({ "title": "Platforms", "lines": ["A hidden platform does not appear anywhere in Korogame. Its games, saves and settings stay as they are"], "rows": rows })
+}
+fn set_platform(store: &Store, key: &str, value: &str) -> io::Result<String> {
+    let p = Platform::from_key(key).ok_or_else(|| io::Error::other("no such platform"))?;
+    let mut ui = store.ui();
+    ui.hidden.retain(|h| *h != p);
+    if value == "0" {
+        ui.hidden.push(p);
+        if ui.hidden.len() == Platform::ALL.len() {
+            return err("one platform has to stay");
+        }
+    }
+    store.save_ui(&ui)?;
+    Ok(format!("{} is {}", p.name(), if value == "0" { "hidden" } else { "shown" }))
+}
+fn console_data(g: &Game) -> Res {
+    let c = console::of(g.platform).ok_or_else(|| io::Error::other("no such console"))?;
+    let mut rows = vec![action("export", "Save this game's saves to a zip file", "Into the folder Korogame saves"), action("folder", &format!("Open {}'s folder", c.engine), "Saves, settings and everything else it keeps")];
+    if g.platform != Platform::N64 {
+        rows.push(open(&format!("import-{}", g.platform.key()), "Import files", if g.platform == Platform::Ps1 { "The BIOS of your console" } else { "Updates, DLC and what the emulator needs" }));
+    }
+    let line = if c.states { "Save and load while playing: Esc or the Xbox button. The game's own saves are kept too" } else { "This console saves inside its games. Korogame keeps those saves" };
+    Ok(json!({ "title": "Saved games", "lines": [line], "rows": rows }))
+}
+fn do_console_data(store: &Store, g: &Game, key: &str) -> io::Result<String> {
+    match (key, console::of(g.platform)) {
+        ("export", _) => saves::export(store, Some(g), &saves::export_dir()),
+        ("folder", Some(c)) => show_folder(&c.data(store)),
+        _ => err("unknown action"),
+    }
+}
 fn ps2_data(store: &Store, g: &Game) -> Res {
-    let ini = fs::read_to_string(ps2_file(store, None)?).unwrap_or_default();
+    let ini = fs::read_to_string(console::settings_file(store, Platform::Ps2, None)?).unwrap_or_default();
     let cards: Vec<String> = names(&ps2_dir(store).join("memcards")).into_iter().filter(|n| n.ends_with(".ps2")).collect();
     let o: Vec<(&str, &str)> = cards.iter().map(|c| (c.as_str(), c.as_str())).collect();
     let mut rows = vec![];
     for n in ["1", "2"] {
         let key = format!("Slot{n}_Filename");
-        rows.push(choice(&key, &format!("Memory card {n}"), get(&ini, "MemoryCards", &key).as_deref().unwrap_or(""), &o, "For all PS2 games"));
+        rows.push(choice(&key, &format!("Memory card {n}"), ini_get(&ini, "MemoryCards", &key).as_deref().unwrap_or(""), &o, "For all PS2 games"));
     }
     rows.push(action("export", "Save this game's saves to a zip file", "Its save states and all memory cards, into the folder Korogame saves"));
     rows.push(action("backup", "Back up cards and save states", "Copied into a new folder with today's date"));
@@ -565,8 +631,8 @@ fn do_ps2_data(store: &Store, g: &Game, key: &str, value: &str) -> io::Result<St
             Ok(format!("{n} files copied to {}", to.display()))
         }
         "Slot1_Filename" | "Slot2_Filename" if names(&dir.join("memcards")).iter().any(|n| n == value) => {
-            let path = ps2_file(store, None)?;
-            fs::write(&path, put(&fs::read_to_string(&path)?, "MemoryCards", key, Some(value)))?;
+            let path = console::settings_file(store, Platform::Ps2, None)?;
+            fs::write(&path, ini_put(&fs::read_to_string(&path)?, "MemoryCards", key, Some(value)))?;
             Ok("Saved".into())
         }
         k => match k.strip_prefix("state:").filter(|s| s.starts_with(g.id.trim_start_matches("ps2-")) && names(&dir.join("sstates")).iter().any(|n| n == s)) {
@@ -584,62 +650,4 @@ fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     v.sort();
     v
-}
-
-/// One value of an ini file.
-fn get(ini: &str, section: &str, key: &str) -> Option<String> {
-    let mut inside = false;
-    ini.lines().find_map(|l| {
-        let l = l.trim();
-        if l.starts_with('[') {
-            inside = l.trim_matches(['[', ']']) == section;
-        }
-        l.split_once('=').filter(|(k, _)| inside && k.trim() == key).map(|(_, v)| v.trim().to_string())
-    })
-}
-/// The file with one value changed or removed; everything else stays as it was.
-fn put(ini: &str, section: &str, key: &str, value: Option<&str>) -> String {
-    let mut out: Vec<String> = vec![];
-    let (mut inside, mut done) = (false, value.is_none());
-    let line = value.map(|v| format!("{key} = {v}"));
-    for l in ini.lines() {
-        let t = l.trim();
-        if t.starts_with('[') {
-            if inside && !done {
-                let end = out.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
-                out.insert(end, line.clone().unwrap());
-                done = true;
-            }
-            inside = t.trim_matches(['[', ']']) == section;
-        } else if inside && t.split_once('=').is_some_and(|(k, _)| k.trim() == key) {
-            if !done {
-                out.push(line.clone().unwrap());
-                done = true;
-            }
-            continue;
-        }
-        out.push(l.into());
-    }
-    if !done {
-        if !inside {
-            out.push(format!("[{section}]"));
-        }
-        out.push(line.unwrap());
-    }
-    out.join("\n") + "\n"
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn edits_ini_files() {
-        let ini = "[A]\nx = 1\n\n[B]\nx = 2\ny = 3\n";
-        assert_eq!(get(ini, "B", "x").as_deref(), Some("2"));
-        assert_eq!(put(ini, "B", "x", Some("9")), "[A]\nx = 1\n\n[B]\nx = 9\ny = 3\n");
-        assert_eq!(put(ini, "A", "z", Some("4")), "[A]\nx = 1\nz = 4\n\n[B]\nx = 2\ny = 3\n");
-        assert_eq!(put(ini, "B", "y", None), "[A]\nx = 1\n\n[B]\nx = 2\n");
-        assert_eq!(put("", "C/D", "k", Some("v")), "[C/D]\nk = v\n");
-        assert_eq!(split("EmuCore/GS/fxaa"), ("EmuCore/GS", "fxaa"));
-    }
 }

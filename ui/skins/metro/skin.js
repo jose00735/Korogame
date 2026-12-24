@@ -19,7 +19,11 @@ korogame.skin("metro", {
     root.append(who, tabs, track);
   },
   show(root, at) {
-    root.querySelectorAll(".tabs button").forEach((b, i) => b.classList.toggle("on", i === at));
+    const tabs = root.querySelector(".tabs"), all = [...tabs.children], on = all[at];
+    all.forEach((b, i) => b.classList.toggle("on", i === at));
+    // More names than fit: they move until the open one and the next are on the screen.
+    const next = all[Math.min(at + 1, all.length - 1)], room = innerWidth * .97 - tabs.offsetLeft;
+    tabs.style.transform = `translateX(${-Math.max(0, Math.min(on.offsetLeft, next.offsetLeft + next.offsetWidth - room))}px)`;
     root.querySelectorAll(".page").forEach((p, i) => {
       p.classList.toggle("on", i === at);
       // Pages at the side are a little smaller, and only their edge is visible.

@@ -1,6 +1,6 @@
 //! Covers and release years. Only game titles and ids are sent.
 use crate::store::{Store, safe};
-use crate::{Game, Platform};
+use crate::{Game, Platform, console};
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, io, time::Duration};
 
@@ -24,9 +24,15 @@ pub fn look_up(store: &Store, game: &Game) -> Res<bool> {
         return Ok(false);
     }
     let mut urls = vec![];
-    if game.platform == Platform::Ps2 {
-        let serial = game.id.trim_start_matches("ps2-");
-        urls.push(format!("https://raw.githubusercontent.com/xlenore/ps2-covers/main/covers/default/{serial}.jpg"));
+    let serial = console::serial(game);
+    match game.platform {
+        Platform::Ps1 => urls.push(format!("https://raw.githubusercontent.com/xlenore/psx-covers/main/covers/default/{serial}.jpg")),
+        Platform::Ps2 => urls.push(format!("https://raw.githubusercontent.com/xlenore/ps2-covers/main/covers/default/{serial}.jpg")),
+        // The third letter is the part of the world.
+        Platform::Ps3 => urls.extend(match serial.as_bytes().get(2) { Some(b'E') => ["EN", "US"], Some(b'J' | b'A') => ["JA", "US"], _ => ["US", "EN"] }.map(|r| format!("https://art.gametdb.com/ps3/coverHQ/{r}/{serial}.jpg"))),
+        // Filed under the names that most collections use for their files.
+        Platform::N64 => urls.push(format!("https://thumbnails.libretro.com/Nintendo%20-%20Nintendo%2064/Named_Boxarts/{}.png", escaped(&game.path.file_stem().unwrap_or_default().to_string_lossy()))),
+        _ => {}
     }
     if let Some(id) = game.id.strip_prefix("gog-") {
         let v = json(&format!("https://api.gog.com/v2/games/{id}"), &[("locale", "en-US")])?;
@@ -67,7 +73,7 @@ pub fn look_up(store: &Store, game: &Game) -> Res<bool> {
         }
     }
     // Games that no shop sells any more: only a title that fits exactly.
-    if game.platform == Platform::Pc && !m.own_cover && m.cover.is_none() {
+    if !m.own_cover && m.cover.is_none() {
         let title = m.title.clone().unwrap_or(game.title.clone());
         if let Some(f) = search_wikipedia(&title)?.into_iter().find(|f| plain(&f.title) == plain(&title)) {
             m.cover = Some(save_cover(store, &game.id, &picture(&f.url)?)?);
@@ -78,6 +84,15 @@ pub fn look_up(store: &Store, game: &Game) -> Res<bool> {
     m.looked_up = true;
     store.save_meta(&game.id, &m)?;
     Ok(true)
+}
+
+/// For an address. That service writes _ for the signs that files cannot have.
+fn escaped(name: &str) -> String {
+    name.bytes().map(|b| match b {
+        b'&' | b'*' | b'/' | b':' | b'`' | b'<' | b'>' | b'?' | b'\\' | b'|' | b'"' => "_".into(),
+        b if b.is_ascii_alphanumeric() || b"-_.".contains(&b) => (b as char).to_string(),
+        b => format!("%{b:02X}"),
+    }).collect()
 }
 
 /// A cover the player picked.
@@ -136,8 +151,9 @@ pub struct Found {
     pub url: String,
 }
 
-/// Covers of games with a similar name, the closest first. `ps2`: PlayStation 2 cases before others.
-pub fn search(store: &Store, name: &str, ps2: bool) -> Vec<Found> {
+/// Covers of games with a similar name, the closest first, and cases of that platform before others.
+pub fn search(store: &Store, name: &str, platform: Platform) -> Vec<Found> {
+    let ps2 = platform == Platform::Ps2;
     let mut all: Vec<Found> = std::thread::scope(|s| {
         let jobs = [
             s.spawn(|| if ps2 { search_ps2(store, name) } else { Ok(vec![]) }),
@@ -268,7 +284,7 @@ pub fn years(store: &Store, games: &[Game]) -> Res<usize> {
     for (g, m) in &missing {
         match g.platform {
             Platform::Pc => wanted.extend(m.steam_id.map(|i| (i.to_string(), g.id.clone()))),
-            Platform::Ps2 => {
+            _ => {
                 // PCSX2 writes "Game - Subtitle", Wikidata "Game: Subtitle" or "Game Subtitle".
                 let t = g.title.replace(['"', '\\'], "");
                 for n in [t.clone(), t.replace(" - ", ": "), t.replace(" - ", " ")] {
@@ -278,11 +294,9 @@ pub fn years(store: &Store, games: &[Game]) -> Res<usize> {
         }
     }
     let mut found = 0;
-    for (platform, lang, pattern) in [
-        (Platform::Pc, "", "?g wdt:P1733 ?k"),
-        (Platform::Ps2, "@en", "?g rdfs:label|skos:altLabel ?k; wdt:P400 wd:Q10680"),
-    ] {
-        let mine = |id: &str| (platform == Platform::Ps2) == id.starts_with("ps2-");
+    for (platform, number) in [(Platform::Pc, ""), (Platform::Ps1, "Q10677"), (Platform::Ps2, "Q10680"), (Platform::Ps3, "Q10683"), (Platform::N64, "Q184839"), (Platform::Switch, "Q19610114")] {
+        let (lang, pattern) = if number.is_empty() { ("", "?g wdt:P1733 ?k".into()) } else { ("@en", format!("?g rdfs:label|skos:altLabel ?k; wdt:P400 wd:{number}")) };
+        let mine = |id: &str| games.iter().any(|g| g.id == id && g.platform == platform);
         let keys: Vec<String> = wanted.iter().filter(|(_, id)| mine(id)).map(|(k, _)| format!("\"{k}\"{lang}")).collect();
         if keys.is_empty() {
             continue;

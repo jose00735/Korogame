@@ -5,7 +5,7 @@ body { background:radial-gradient(ellipse 90% 70% at 85% 110%,#fff 0,#fff0 70%),
 .who { position:absolute; right:13.333vh; top:6.389vh; display:flex; gap:2.5vh; align-items:center; text-align:right }
 .who strong { display:block; font-size:2.593vh; line-height:2.593vh; font-weight:400 } .who .clock { font-size:1.759vh; opacity:.7 }
 .who .face { width:4.259vh; height:4.259vh; background:linear-gradient(145deg,#8d969c,#3b4148) } .who .icon { width:100%; height:100%; padding:0.556vh }
-#home .tabs { position:absolute; left:calc(50vw - 50vh); top:15.37vh; display:flex; gap:7.407vh }
+#home .tabs { position:absolute; left:calc(50vw - 50vh); top:15.37vh; display:flex; gap:7.407vh; white-space:nowrap; transition:transform .42s cubic-bezier(.1,.75,.15,1) }
 #home .tabs button { font-size:3.889vh; line-height:5.37vh; padding:0; opacity:.55; box-shadow:none; font-weight:300 }
 #home .tabs button.on { opacity:1; color:#0d780d }
 #home .track { position:absolute; top:24.63vh; left:calc(50vw - 57.778vh) }

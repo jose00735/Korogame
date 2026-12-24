@@ -1,5 +1,6 @@
 //! Korogame's window: Servo draws the interface, `api` answers its requests.
 mod api;
+mod bluetooth;
 mod builder;
 mod desktop;
 mod display;
@@ -8,6 +9,7 @@ mod pad;
 mod session;
 mod skins;
 mod sound;
+mod wifi;
 
 use euclid::Scale;
 use servo::{
@@ -33,8 +35,8 @@ pub const HOME: &str = "http://korogame.invalid/";
 pub enum Event {
     Wake,
     Reply(u64, api::Reply),
-    /// A button for the interface: from a controller, or from --press.
-    Button(String),
+    /// A button for the interface: from a player's controller, or from --press (player 0).
+    Button(String, usize),
     Started(session::Session),
     Picture,
     Emulator(serde_json::Value),
@@ -87,7 +89,7 @@ impl State {
             g.send(c);
         }
     }
-    fn button(&self, name: &str) {
+    fn button(&self, name: &str, player: usize) {
         if self.leaving.get() {
             return;
         }
@@ -95,22 +97,29 @@ impl State {
             // The controller belongs to the window in front, except for the Xbox button.
             if name == "guide" && self.api.has_pc() {
                 self.api.standby();
+            } else if name == "guide" {
+                std::thread::spawn(desktop::front_korogame);
+                self.window.focus_window();
             }
             return;
         }
         if !self.playing.get() {
-            self.script(format!("korogameInput({})", serde_json::json!(name)));
+            self.script(format!("korogameInput({}, {player})", serde_json::json!(name)));
         } else if name == "guide" {
             self.menu();
         }
     }
+    /// Games get the controllers while they have the screen, Korogame's own menus never share them.
+    fn share(&self) {
+        self.api.pads.pass(!self.focused.get() || self.playing.get() && !self.leaving.get());
+    }
     /// Pauses the game and shows Korogame over it.
     fn menu(&self) {
         self.command("pause");
-        let Some(info) = self.game.borrow().as_ref().map(|g| serde_json::json!({ "id": g.id, "title": g.title, "platform": "ps2", "frozen": true })) else { return };
+        let Some(info) = self.game.borrow().as_ref().map(|g| serde_json::json!({ "id": g.id, "title": g.title, "platform": g.platform, "frozen": true })) else { return };
         self.leaving.set(true);
         let raw = self.last_picture();
-        self.api.standby_ps2(info, move || {
+        self.api.standby_console(info, move || {
             let (w, h, raw) = raw?;
             // The graphics card counts rows from below.
             desktop::jpeg(w, h, |x, y| {
@@ -182,6 +191,7 @@ impl WebViewDelegate for State {
 
 struct App {
     proxy: EventLoopProxy<Event>,
+    pads: pad::Pads,
     windowed: bool,
     state: Option<Rc<State>>,
 }
@@ -205,7 +215,7 @@ impl ApplicationHandler<Event> for App {
             Event::Wake => {}
             Event::Reply(id, reply) => s.api.finish(id, reply),
             // For tests: --press "5:key=a" types.
-            Event::Button(name) if name.starts_with("key=") => {
+            Event::Button(name, _) if name.starts_with("key=") => {
                 let key = match &name[4..] { "Enter" => Key::Named(NamedKey::Enter), "Backspace" => Key::Named(NamedKey::Backspace), c => Key::Character(c.into()) };
                 if let Some(v) = &*s.webview.borrow() {
                     for state in [KeyState::Down, KeyState::Up] {
@@ -214,8 +224,8 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             // And "5:game=<id>" opens a game's menu.
-            Event::Button(name) if name.starts_with("game=") => s.script(format!("openDisc(games.find(g => g.id === {:?}))", &name[5..])),
-            Event::Button(ref name) => s.button(name),
+            Event::Button(name, _) if name.starts_with("game=") => s.script(format!("openDisc(games.find(g => g.id === {:?}))", &name[5..])),
+            Event::Button(name, player) => s.button(&name, player),
             Event::Started(g) => {
                 *s.game.borrow_mut() = Some(g);
                 s.window.focus_window();
@@ -238,11 +248,18 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Emulator(v) => {
                 if v["event"] == "error" {
-                    eprintln!("PCSX2: {v}");
+                    eprintln!("{}: {v}", s.game.borrow().as_ref().map_or("emulator", |g| g.engine));
                     // Once there is a picture, problems are not fatal (no sound, for example).
                     if s.shown.borrow().is_none() && !v["text"].as_str().is_some_and(|t| t.contains("audio stream")) {
                         s.script(format!("korogameError({})", v["text"]));
                     }
+                } else if v["event"] == "progress" {
+                    if s.shown.borrow().is_none() {
+                        s.script(format!("korogameProgress({v})"));
+                    }
+                } else if v["event"] == "info" {
+                    eprintln!("emulator: {v}");
+                    s.script(format!("say({})", v["text"]));
                 }
             }
             Event::Standby(v) => s.script(format!("korogameStandby({v})")),
@@ -279,6 +296,7 @@ impl ApplicationHandler<Event> for App {
                 s.resume(); // the emulator only works on commands while it runs
             }
         }
+        s.share();
         s.servo.spin_event_loop();
     }
 
@@ -355,6 +373,7 @@ impl ApplicationHandler<Event> for App {
             }
             _ => {}
         }
+        s.share();
         s.servo.spin_event_loop();
     }
 }
@@ -369,9 +388,9 @@ impl App {
         let context = WindowRenderingContext::new(events.display_handle()?, window.window_handle()?, window.inner_size())
             .map_err(|e| format!("no graphics: {e:?}"))?;
         let _ = context.make_current();
-        let painter = draw::Painter::new(&context.glow_gl_api()).inspect_err(|e| eprintln!("PS2 games cannot be shown: {e}")).ok();
+        let painter = draw::Painter::new(&context.glow_gl_api()).inspect_err(|e| eprintln!("console games cannot be shown: {e}")).ok();
         let formats = painter.as_ref().map(|p| p.formats.clone()).unwrap_or_default();
-        let api = api::Api::new(self.proxy.clone(), formats)?;
+        let api = api::Api::new(self.proxy.clone(), formats, self.pads.clone())?;
         api.set_size(window.inner_size().into());
         let servo = ServoBuilder::default().event_loop_waker(Box::new(Waker(self.proxy.clone()))).build();
         let scale = window.scale_factor() as f32;
@@ -448,7 +467,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let events = EventLoop::<Event>::with_user_event().build()?;
-    pad::start(events.create_proxy());
+    let proxy = events.create_proxy();
+    let pads = pad::start(std::env::var("KOROGAME_PADS").ok(), move |name, player| drop(proxy.send_event(Event::Button(name.into(), player))));
     // For tests: --press "4:right 5:a" presses buttons at those seconds.
     if let Some(list) = std::env::args().skip_while(|a| a != "--press").nth(1) {
         let proxy = events.create_proxy();
@@ -457,10 +477,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             for (at, name) in list.split(' ').filter_map(|p| p.split_once(':')) {
                 let at = std::time::Duration::from_secs_f32(at.parse().unwrap_or(0.0));
                 std::thread::sleep(at.saturating_sub(start.elapsed()));
-                let _ = proxy.send_event(Event::Button(name.into()));
+                let _ = proxy.send_event(Event::Button(name.into(), 0));
             }
         });
     }
-    let mut app = App { proxy: events.create_proxy(), windowed: std::env::args().any(|a| a == "--window"), state: None };
-    Ok(events.run_app(&mut app)?)
+    let mut app = App { proxy: events.create_proxy(), pads, windowed: std::env::args().any(|a| a == "--window"), state: None };
+    let result = events.run_app(&mut app);
+    // Games are closed and saved here. What Servo's script engine does when a program ends normally crashes.
+    drop(app);
+    if let Err(e) = &result {
+        eprintln!("{e}");
+    }
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    // SAFETY: ends the process without those handlers.
+    unsafe { libc::_exit(result.is_err() as i32) }
 }

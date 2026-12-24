@@ -1,6 +1,6 @@
 # Korogame
 
-All my games on one screen: Windows games through Proton, PS2 games through a patched PCSX2 that draws inside Korogame's own window. Rust, with the interface in [Servo](https://servo.org).
+All my games on one screen: Windows games through Proton, and PlayStation 1, 2 and 3, Nintendo 64 and Switch games through emulators that draw inside Korogame's own window. Rust, with the interface in [Servo](https://servo.org).
 
 ## Install on Arch Linux
 
@@ -11,7 +11,7 @@ cd korogame
 korogame-build setup
 ```
 
-The first command compiles the package, which takes several minutes. `setup` asks for a folder for Korogame's data, installs what the cores need, and offers the login screen, the start menu (GRUB) and the controller driver. Then open Korogame from the menu: it builds its PC and PlayStation 2 cores there. You bring your own games and PS2 BIOS.
+The first command compiles the package, which takes several minutes. `setup` asks for a folder for Korogame's data, installs what the cores need, and offers the login screen, the start menu (GRUB) and the controller driver. Then open Korogame from the menu: build the cores you want there. You bring your own games and the files of your own consoles.
 
 An existing storage is used with `korogame-build folder <path>`. `sudo pacman -R korogame` removes the program, the login session and the GRUB entry again; games, saves and settings stay in your folder.
 
@@ -26,6 +26,7 @@ Without the package, `./korogame-build setup` does the same inside the project f
 | `./korogame-build storage` | creates and mounts the Linux disk image (NTFS cannot hold Proton's files) |
 | `./korogame-build proton` | installs Proton, umu-launcher and the game runtime |
 | `./korogame-build pcsx2 [stable, nightly or a tag]` | downloads, patches and compiles PCSX2; if it fails, the installed version stays |
+| `./korogame-build duckstation` / `rpcs3` / `mupen64plus` / `eden` | the same for PlayStation, PlayStation 3, Nintendo 64 and Switch. RPCS3 compiles its own LLVM and takes the longest |
 | `./korogame-build steam` | installs the Steam program; asks first |
 | `./korogame-build xbox [zip or folder]` | downloads the latest Xbox 360 system update from Microsoft, or uses your copy, and takes the sounds, start sound, icons and buttons out |
 | `./korogame-build controller` | installs the driver xpadneo for Xbox controllers over Bluetooth; asks first |
@@ -40,27 +41,49 @@ Needs clang, lld, cargo, curl, python and ImageMagick. Only `setup`, `controller
 
 ## Cores and skins
 
-**Cores** (Start button, or System > Cores) downloads, patches and compiles what runs the games: Proton for PC, PCSX2 for PS2. It opens by itself while one is missing, shows all the output, and offers new versions. The full logs are in `build/*.log` and `umu/setup.log` in the image.
+**Cores** (Start button, or System > Cores) downloads, patches and compiles what runs the games: Proton for PC, DuckStation for PlayStation, PCSX2 for PS2, RPCS3 for PS3, Mupen64Plus with GLideN64 for Nintendo 64, Eden for Switch. One is enough to begin. It opens by itself while there is none, shows all the output, and offers new versions. The full logs are in `build/*.log` and `umu/setup.log` in the image.
 
 **Skins** (X on the home screen, or System > Skins): Metro and Blades, or your own in `data/skins/`. How to make one: `ui/skins/README.md`. Menu sounds, icons and buttons come from your own Xbox 360 system update (`./korogame-build xbox`, `core/src/xbox.rs`); without it the menus are silent. System > Sounds sets the volume. The files stay on your computer and are never part of this project.
 
-**Controllers:** some Xbox One controllers (firmware 9.03) send a broken description over Bluetooth. They connect, but Linux ignores them (`unbalanced collection` in the kernel log). Korogame tells you, and `./korogame-build controller` fixes it.
+**Platforms** (System > Platforms) hides what you do not use, such as PC. Nothing is deleted.
+
+## Files from your consoles
+
+**Import files** on a console's page says what is missing, checks each file and copies it to the right place:
+
+| Console | Needs | Can have |
+|---|---|---|
+| PlayStation | BIOS, 512 KB | |
+| PlayStation 2 | BIOS, 4 MB or more | |
+| PlayStation 3 | firmware `PS3UPDAT.PUP` | games, updates and DLC `.pkg`, licences `.rap` |
+| Nintendo 64 | nothing | |
+| Switch | `prod.keys` | `title.keys`, firmware (a zip or folder with `.nca` files), updates and DLC `.nsp` |
+
+## Controllers
+
+Korogame takes every controller for itself and gives games its own ones, one for each player (`app/src/pad.rs`). So **only Korogame ever gets the Xbox button**: not Steam, not a game. It also means that games get nothing while a menu is open. For this the user has to be in the group `input` or may write to `/dev/uinput`.
+
+The numbers at the bottom right are the players; each lights up while that controller is used. **System > Controllers** changes the order, lets a controller rumble, and has a test that shows every button, stick and trigger. A controller that falls asleep keeps its number.
+
+**System > Bluetooth** finds (when you ask it to), pairs, connects and forgets controllers, and **System > Wi-Fi** does the same with networks, both without a desktop. They talk to BlueZ and NetworkManager, which have to be installed; Wi-Fi passwords are kept only by NetworkManager. Networks that ask for a user name are not supported. Text is written with the controller on a keyboard on the screen.
+
+**Not recognised:** some Xbox One controllers (firmware 9.03) send a broken description over Bluetooth. They connect, but Linux ignores them (`unbalanced collection` in the kernel log). Korogame tells you, and `./korogame-build controller` fixes it.
 
 ## Games
 
-**Add a game** (PC or System page): a portable game's folder or its .exe, a folder of PS2 discs, or a Steam library. Files stay where they are.
+**Add a game** (PC or System page): a portable game's folder or its .exe, a folder with games of a console, or a Steam library. Files stay where they are.
 
 Each game's menu has:
 - **Proton settings**: a recommendation with its reasons, the program, Proton version, drivers, processor threads and the last log. Mark a game as *Runs well* and Korogame stops warning about launchers.
 - **Game environment**: winecfg, extra components, and a fresh start that keeps the old environment.
-- **PCSX2 settings**: for one game or for all.
+- **Emulator settings**: for all games of a console; for PlayStation 1, 2 and 3 also for a single game.
 - **Change cover**: covers found online for a similar name, own picture, kind of case, title, year.
 
 Logs: `data/logs/<game>.log` in the image, and `.old.log` for the start before. They begin with the exact command and end with the known causes of a problem.
 
 32-bit games run on the 64-bit graphics drivers (`PROTON_USE_WOW64=1`), because Arch has no 32-bit ones without multilib. Proton's own fixes need the plain Steam number in `GAMEID`.
 
-**Steam** (System > Steam): games that need it start Steam in the background and wait until you are signed in. Korogame then starts Proton the way Steam does, without umu, which would cut the connection to Steam. The environment and saved games stay the same.
+**Steam** (System > Steam): games that need it start Steam in the background and wait until you are signed in. Korogame adds a game's library to Steam's own list if it is missing there, because Steam otherwise reports its DLC as not installed; that needs one restart of Steam, and the old list stays as `libraryfolders.vdf.before-korogame`. Korogame then starts Proton the way Steam does, without umu, which would cut the connection to Steam. The environment and saved games stay the same.
 
 A game that hangs without a window blocks every later start of it. Its menu then shows **Stop game**.
 
@@ -68,16 +91,17 @@ Some copies bring an old `mf.dll` that crashes at the first video; Korogame uses
 
 ## Pausing and changing games
 
-The **Xbox button** (Esc on the keyboard for PS2) pauses the game: its last picture stays, dims, and the menu comes over it. *Continue*, or the Xbox button from anywhere, goes back. *Korogame menu* (B) leaves the game paused and shows it first on Home.
+The **Xbox button** (Esc on the keyboard for console games) pauses the game: its last picture stays, dims, and the menu comes over it. *Continue*, or the Xbox button from anywhere, goes back. *Korogame menu* (B) leaves the game paused and shows it first on Home.
 
 - **PC games** run in a systemd scope of their own, which Linux freezes as a whole (`cgroup.freeze`, `core/src/run.rs`). KWin brings the windows forward and gives the last picture (`app/src/desktop.rs`). A frozen game stays in memory, so only one can wait. When Korogame ends, even in a crash, a small guard process wakes the game.
-- **PS2 games** make room for another one: PCSX2 writes the exact spot to its own file (`.resume.p2s`), and the game's menu then offers *Continue where you left*. Your own save states are not touched.
+- **PlayStation 1 and 2 and Nintendo 64 games** make room for another one: the emulator writes the exact spot to its own file, and the game's menu then offers *Continue where you left*. Your own save states are not touched.
+- **PlayStation 3 and Switch games** can be paused, but their emulators cannot keep the exact spot. Korogame asks before it closes one for another game.
 - **Online games** with anti-cheat keep running behind the menu. *Proton settings > Pause behind the menu* changes that for each game.
 - While a PC game is in front, Korogame ignores the controller, except for the Xbox button.
 
 ## Saved games
 
-**System > Save games** puts all saves into one zip file in `~/DATA/Korogame saves`: a folder for each game, all PS2 memory cards and save states, and `saves.json` with dates and checksums. Every file is read back after writing. Import shows the contents first, and what is replaced goes into `data/backups/saves`. A single game: *Game environment* or *Save states and memory cards*. Where games save comes from the open [Ludusavi list](https://github.com/mtkennerly/ludusavi-manifest) (`core/src/saves.rs`); a game that is not in it is left out.
+**System > Save games** puts all saves into one zip file in `~/DATA/Korogame saves`: a folder for each game, the memory cards, saves and save states of all consoles, and `saves.json` with dates and checksums. Every file is read back after writing. Import shows the contents first, and what is replaced goes into `data/backups/saves`. A single game: *Game environment* or *Saved games and files*. Where games save comes from the open [Ludusavi list](https://github.com/mtkennerly/ludusavi-manifest) (`core/src/saves.rs`); a game that is not in it is left out.
 
 **Windows:** before a PC game starts, Korogame looks for its saves on the Windows partition. It opens it for reading only and never writes there. When Windows and Korogame have different saves, you choose by date. The partition needs your password once after each start of the computer.
 
@@ -93,16 +117,21 @@ The **Xbox button** (Esc on the keyboard for PS2) pauses the game: its last pict
 
 | Folder | Contents |
 |---|---|
-| `app/` | the window, the small Wayland server that PCSX2 draws to, controllers |
-| `core/` | finding games, covers, years, starting Proton |
+| `app/` | the window, the small Wayland server that the emulators draw to, controllers, Bluetooth, Wi-Fi |
+| `core/` | finding games, covers, years, starting Proton; `core/src/console.rs` is the table of all consoles |
 | `ui/` | the interface; `ui/skins/` the built-in skins |
 | `pcsx2/frontend/` | what gets added to PCSX2: one folder and one line in its CMakeLists. `pcsx2/patches/*.patch` are applied too, if there are any |
+| `emulators/` | the same for the other emulators; `emulators/common/korogame.h` is how they talk to Korogame |
+| `tools/controller.py` | a pretended controller for those tests |
 | `tools/nested.sh` | tests in an invisible desktop; `KG_SOUND=1` also records the sound, `KG_STRICT=1` uses the real rules for screenshots |
+| `tools/radio.py` | pretended Bluetooth and Wi-Fi for those tests, so that they never touch the real radio |
 | `packaging/arch/` | the Arch package, built by `make-arch-package.sh` |
 | `storage/`, `cache/` | the disk image and downloads |
 
-In the image: `data/sources.json` lists the game folders, `data/meta` what was added to each game, `data/prefixes` one Proton environment per game, `data/pcsx2` PS2 settings, memory cards and saves, `data/logs` the last start of each game.
+In the image: `data/sources.json` lists the game folders, `data/meta` what was added to each game, `data/prefixes` one Proton environment per game, `data/pcsx2`, `data/duckstation`, `data/rpcs3`, `data/mupen64plus` and `data/eden` the settings and saves of each console, `data/logs` the last start of each game.
+
+DuckStation is built from its last version under the GPL (commit `aa955b8`). Later ones forbid changed versions.
 
 PCSX2 (GPL 3) does not accept AI-written contributions: do not send them anything from `pcsx2/`.
 
-License: GPL 3 or later. The fonts Selawik and Barlow are under the SIL Open Font License, see `ui/fonts/`. Korogame is not connected to Microsoft, Sony, Valve or the PCSX2 project, and contains none of their files.
+License: GPL 3 or later. The fonts Selawik and Barlow are under the SIL Open Font License, see `ui/fonts/`. Korogame is not connected to Microsoft, Sony, Nintendo, Valve or any of the emulator projects, and contains none of their files.

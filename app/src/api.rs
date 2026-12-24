@@ -1,7 +1,7 @@
 //! Answers the interface: its own files, covers, the library and starting games.
-use crate::{Event, HOME, desktop, skins, sound, builder::Builder, display::Formats, session::Session};
+use crate::{Event, HOME, bluetooth::Bluetooth, desktop, pad::Pads, skins, sound, wifi::Wifi, builder::Builder, display::Formats, session::Session};
 use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE};
-use korogame_core::{Game, Platform, online, run, saves, sheet, steam, store::Store, ubisoft};
+use korogame_core::{Game, Platform, console, online, run, saves, sheet, steam, store::Store, ubisoft};
 use serde_json::{Value, json};
 use servo::{WebResourceLoad, WebResourceResponse};
 use std::cell::{Cell, RefCell};
@@ -31,6 +31,7 @@ impl Reply {
 }
 
 pub struct Api {
+    pub pads: Pads,
     shared: Arc<Shared>,
     waiting: RefCell<HashMap<u64, WebResourceLoad>>,
     next: Cell<u64>,
@@ -39,10 +40,13 @@ pub struct Api {
 /// What the answering threads need.
 struct Shared {
     store: Store,
+    pads: Pads,
+    bluetooth: Bluetooth,
+    wifi: Wifi,
     proxy: EventLoopProxy<Event>,
     formats: Formats,
     size: Mutex<(u32, u32)>,
-    /// A PS2 game is running or starting.
+    /// A console game is running or starting.
     busy: AtomicBool,
     /// Windows games that run now, newest last.
     pc: Mutex<Vec<Game>>,
@@ -58,13 +62,13 @@ struct Shared {
 }
 
 impl Api {
-    pub fn new(proxy: EventLoopProxy<Event>, formats: Formats) -> io::Result<Api> {
-        let shared = Shared { store: Store::open()?, proxy, formats, size: Mutex::default(), busy: AtomicBool::new(false), pc: Mutex::default(), held: Mutex::default(), still: Mutex::default(), drawn: Default::default(), progress: Mutex::default(), builder: Builder::default(), sounds: Default::default() };
+    pub fn new(proxy: EventLoopProxy<Event>, formats: Formats, pads: Pads) -> io::Result<Api> {
+        let shared = Shared { store: Store::open()?, pads: pads.clone(), bluetooth: Default::default(), wifi: Default::default(), proxy, formats, size: Mutex::default(), busy: AtomicBool::new(false), pc: Mutex::default(), held: Mutex::default(), still: Mutex::default(), drawn: Default::default(), progress: Mutex::default(), builder: Builder::default(), sounds: Default::default() };
         run::thaw_all(&shared.store);
         if shared.store.ui().steam && steam::installed() && !steam::status().running {
             let _ = steam::open(true).inspect_err(|e| eprintln!("Steam: {e}"));
         }
-        Ok(Api { shared: Arc::new(shared), waiting: RefCell::default(), next: Cell::new(0) })
+        Ok(Api { pads, shared: Arc::new(shared), waiting: RefCell::default(), next: Cell::new(0) })
     }
     pub fn set_size(&self, size: (u32, u32)) {
         *self.shared.size.lock().unwrap() = size;
@@ -117,8 +121,8 @@ impl Api {
             }
         });
     }
-    /// The picture of a PS2 game that was just paused.
-    pub fn standby_ps2(&self, info: Value, picture: impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static) {
+    /// The picture of a console game that was just paused.
+    pub fn standby_console(&self, info: Value, picture: impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static) {
         let s = self.shared.clone();
         std::thread::spawn(move || {
             let n = s.keep(picture().inspect_err(|e| eprintln!("picture of the game: {e}")).unwrap_or_default());
@@ -207,12 +211,12 @@ fn send(load: WebResourceLoad, reply: Reply) {
     out.finish();
 }
 
-fn play_ps2(s: &Shared, g: &Game, spot: bool) -> io::Result<Value> {
-    if s.formats.is_empty() {
+fn play_console(s: &Shared, g: &Game, spot: bool) -> io::Result<Value> {
+    if s.formats.list.is_empty() {
         return Err(io::Error::other("this graphics driver cannot share pictures between programs"));
     }
     if s.busy.swap(true, Ordering::Relaxed) {
-        return Err(io::Error::other("another PS2 game is still running"));
+        return Err(io::Error::other("another console game is still running"));
     }
     let size = *s.size.lock().unwrap();
     match Session::start(&s.store, g, spot, size, s.formats.clone(), s.proxy.clone()) {
@@ -282,7 +286,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
                 false => store.save_ui(&ui).map(|()| json!(ui)),
                 true => {
                     let player = std::env::var("USER").unwrap_or_default();
-                    Ok(json!({ "skin": ui.skin, "recent": ui.recent, "sound": ui.sound.unwrap_or(2), "player": player, "padRefused": korogame_core::pads::refused(), "startSound": korogame_core::xbox::has_start(store, ui.skin.as_deref().unwrap_or("metro")), "original": skins::original(store), "session": std::env::var_os("KOROGAME_SESSION").is_some(), "noIntro": std::env::var_os("KOROGAME_NO_INTRO").is_some() }))
+                    Ok(json!({ "skin": ui.skin, "recent": ui.recent, "sound": ui.sound.unwrap_or(2), "player": player, "padRefused": korogame_core::pads::refused(), "platforms": console::list(), "hidden": ui.hidden, "startSound": korogame_core::xbox::has_start(store, ui.skin.as_deref().unwrap_or("metro")), "original": skins::original(store), "session": std::env::var_os("KOROGAME_SESSION").is_some(), "noIntro": std::env::var_os("KOROGAME_NO_INTRO").is_some() }))
                 }
             }
         }
@@ -291,8 +295,12 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
             Ok(json!({}))
         }
         "api/steam" => match arg("do") {
-            "ready" => steam::ready(std::time::Duration::from_secs(120)).map(|()| json!({})),
-            _ => Ok(json!(steam::status())),
+            "ready" => steam::ready(std::time::Duration::from_secs(120), game().ok().as_ref().and_then(run::library)).map(|()| json!({})),
+            _ => {
+                let mut v = json!(steam::status());
+                v["library"] = json!(game().ok().as_ref().and_then(run::library).is_none_or(steam::knows));
+                Ok(v)
+            }
         },
         "api/running" => game().map(|g| json!(g.platform == Platform::Pc && run::running(store, &g.id))),
         "api/drawn" => {
@@ -319,10 +327,10 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
         },
         "api/room" => Ok(json!({ "text": run::room() })),
         "api/spot" => game().map(|g| {
-            let time = store.spot(&g).and_then(|p| p.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+            let time = console::spot(store, &g).and_then(|p| p.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
             json!({ "time": time.map(|t| t.as_millis() as u64) })
         }),
-        "api/forget-spot" => game().and_then(|g| match store.spot(&g).filter(|p| p.is_file()) {
+        "api/forget-spot" => game().and_then(|g| match console::spot(store, &g).filter(|p| p.is_file()) {
             Some(p) => std::fs::remove_file(p).map(|()| json!({})),
             None => Ok(json!({})),
         }),
@@ -341,11 +349,25 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
             s.builder.stop();
             Ok(json!({}))
         }
+        // Everybody's buttons, for the numbers at the bottom and the test.
+        "api/pads" => Ok(s.pads.list()),
+        "api/sheet" if arg("sheet") == "pads" => Ok(s.pads.sheet()),
+        "api/sheet" if arg("sheet") == "bluetooth" => Ok(s.bluetooth.sheet()),
+        "api/sheet" if arg("sheet") == "wifi" => Ok(s.wifi.sheet()),
+        "api/set" if ["pads", "bluetooth", "wifi"].contains(&arg("sheet")) => {
+            let (key, value) = (arg("key"), arg("value"));
+            match arg("sheet") {
+                "pads" => s.pads.set(key, value).map(|n| (n, s.pads.sheet())),
+                "wifi" => s.wifi.set(key, value).map(|n| (n, s.wifi.sheet())),
+                _ => s.bluetooth.set(key, value).map(|n| (n, s.bluetooth.sheet())),
+            }.map(|(note, sheet)| json!({ "note": note, "sheet": sheet }))
+        }
         "api/sheet" => sheet::show(store, arg("sheet"), game().ok().as_ref()),
         "api/set" => {
-            // PCSX2 writes its settings when it ends, over anything changed meanwhile.
-            if s.busy.load(Ordering::Relaxed) && (["ps2", "saves", "saves-in"].contains(&arg("sheet")) || arg("id").starts_with("ps2-") && arg("sheet") != "cover") {
-                Err(io::Error::other("quit the PS2 game first"))
+            // Emulators write their settings when they end, over anything changed meanwhile.
+            let console = Platform::from_key(arg("sheet").trim_start_matches("import-")).is_some() || game().is_ok_and(|g| g.platform != Platform::Pc) && !arg("sheet").starts_with("cover");
+            if s.busy.load(Ordering::Relaxed) && (console || ["saves", "saves-in"].contains(&arg("sheet"))) {
+                Err(io::Error::other("quit the running game first"))
             } else {
                 sheet::set(store, arg("sheet"), game().ok().as_ref(), arg("key"), arg("value"))
             }
@@ -360,7 +382,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
                 });
                 json!({})
             }),
-            Platform::Ps2 => play_ps2(s, &g, query.contains_key("spot")),
+            _ => play_console(s, &g, query.contains_key("spot")),
         }.inspect(|_| {
             s.progress.lock().unwrap().clear();
             let mut ui = store.ui();
@@ -397,6 +419,6 @@ fn show(store: &Store, g: &Game) -> Value {
         "works": m.works,
         "steam": run::uses_steam(g, &m),
         "ubisoft": ubisoft::provided(store, &m),
-        "scan": m.whole.unwrap_or(g.platform == Platform::Ps2 && !m.own_cover), // shows the whole front, with its own band
+        "scan": m.whole.unwrap_or(g.platform != Platform::Pc && !m.own_cover), // shows the whole front, with its own band
     })
 }

@@ -72,7 +72,7 @@ impl Painter {
                 program,
                 vao: gl.create_vertex_array()?,
                 texture: gl.create_texture()?,
-                formats: formats(display, qf, qm),
+                formats: Formats { list: formats(display, qf, qm), device: device(display) },
             })
         }
     }
@@ -127,7 +127,25 @@ impl Painter {
 
 const NO_MODIFIER: u64 = 0x00ff_ffff_ffff_ffff;
 
-fn formats(display: Handle, qf: QueryFormats, qm: QueryModifiers) -> Formats {
+/// The number of the graphics card that draws the window.
+fn device(display: Handle) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    type Attribute = unsafe extern "C" fn(Handle, i32, *mut isize) -> u32;
+    type Text = unsafe extern "C" fn(Handle, i32) -> *const c_char;
+    // SAFETY: the documented types; the answer is a terminated text that EGL keeps.
+    let node = unsafe {
+        let (attribute, text): (Attribute, Text) = (load("eglQueryDisplayAttribEXT").ok()?, load("eglQueryDeviceStringEXT").ok()?);
+        let mut d = 0isize;
+        if attribute(display, 0x322c, &mut d) == 0 || d == 0 {
+            return None;
+        }
+        // The render node, else the main one.
+        let name = [0x3377, 0x3233].iter().map(|k| text(d as Handle, *k)).find(|t| !t.is_null())?;
+        std::ffi::CStr::from_ptr(name).to_str().ok()?.to_string()
+    };
+    Some(std::fs::metadata(node).ok()?.rdev())
+}
+fn formats(display: Handle, qf: QueryFormats, qm: QueryModifiers) -> Vec<(u32, u64)> {
     // XRGB, ARGB, XBGR, ABGR with 8 and with 10 bits.
     let wanted: Vec<u32> = [b"XR24", b"AR24", b"XB24", b"AB24", b"XR30", b"AR30", b"XB30", b"AB30"].iter().map(|f| u32::from_le_bytes(**f)).collect();
     let mut out = vec![];

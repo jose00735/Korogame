@@ -1,6 +1,20 @@
-//! Xbox controllers that are connected over Bluetooth but that Linux cannot read.
+//! Controllers: what programs are told about them, and those that Linux cannot read.
 use std::fs;
 use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Korogame has all controllers and gives programs its own ones, which look like Xbox 360 controllers.
+pub static VIRTUAL: AtomicBool = AtomicBool::new(false);
+/// Without this, programs that know the real ones would show each controller twice.
+pub fn only_ours(c: &mut Command) {
+    if VIRTUAL.load(Ordering::Relaxed) {
+        for name in ["SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "SDL_JOYSTICK_IGNORE_DEVICES_EXCEPT"] {
+            c.env(name, "0x045e/0x028e");
+        }
+        c.env("SDL_JOYSTICK_HIDAPI", "0");
+    }
+}
 
 /// Some controllers send a broken description of themselves. The kernel then refuses them: they stay
 /// connected, but no program sees them. The driver from `korogame-build controller` repairs it.

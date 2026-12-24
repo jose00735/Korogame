@@ -3,6 +3,7 @@
 #   nested.sh <picture folder> "<seconds> <seconds>..." <command>...
 # Own home, runtime folder and D-Bus: nothing reaches the real desktop or its sound.
 # KG_STRICT=1 lets only programs with a menu file in ~/.local/share/applications/korogame*.desktop take pictures, as on a real desktop.
+# Korogame leaves the player's real controllers alone here; KOROGAME_PADS=<begin of a name> lets it take those.
 # KG_SOUND=1 adds a private sound system without speakers; what it plays is kept in <picture folder>/sound.wav.
 set -u
 OUT="$(realpath -m "$1")"; TIMES="$2"; shift 2
@@ -18,7 +19,7 @@ if [ -z "${KG_NESTED:-}" ]; then
     [ -z "${KG_STRICT:-}" ] || install -Dm644 -t "$T/home/.local/share/applications" "$HOME"/.local/share/applications/korogame*.desktop
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u PULSE_SERVER -u XAUTHORITY KG_NESTED=1 HOME="$T/home" XDG_RUNTIME_DIR="$T/run" \
         XDG_DATA_HOME="$T/home/.local/share" XDG_CONFIG_HOME="$T/home/.config" XDG_CACHE_HOME="$T/home/.cache" \
-        KDE_DEBUG=1 KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=$([ -n "${KG_STRICT:-}" ] && echo 0 || echo 1) \
+        KDE_DEBUG=1 KOROGAME_PADS="${KOROGAME_PADS:-nothing}" KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=$([ -n "${KG_STRICT:-}" ] && echo 0 || echo 1) \
         dbus-run-session -- "$0" "$OUT" "$TIMES" "$@"
     rc=$?
     # Programs that left the group (Steam, games in their own group) still have this home.
@@ -34,6 +35,11 @@ kwin_wayland --virtual --width "${KG_W:-1920}" --height "${KG_H:-1080}" --no-loc
 KWIN=$!
 for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/kg-test" ] && break; sleep 0.2; done
 export WAYLAND_DISPLAY=kg-test
+# The real Bluetooth and Wi-Fi are never touched: a search can already be too much for an adapter.
+export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/system-bus-nested"
+dbus-daemon --session --nofork --address="$DBUS_SYSTEM_BUS_ADDRESS" >"$OUT/bus.log" 2>&1 & RADIO=($!)
+for _ in $(seq 30); do [ -S "$XDG_RUNTIME_DIR/system-bus-nested" ] && break; sleep 0.1; done
+python3 -I "$(dirname "$0")/radio.py" >"$OUT/radio.log" 2>&1 & RADIO+=($!)
 # kwin starts its X11 server on demand and tells only its own programs where it is.
 for _ in $(seq 50); do [ -f "$XDG_RUNTIME_DIR/x11" ] && break; sleep 0.1; done
 read -r D X <"$XDG_RUNTIME_DIR/x11" && [ -n "$D" ] && export DISPLAY="$D" XAUTHORITY="$X"
@@ -67,5 +73,6 @@ done
 if kill -0 $APP 2>/dev/null; then echo "still running after ${at}s"; else wait $APP; echo "ended by itself, code $?"; fi
 kill -TERM -- -$APP 2>/dev/null; sleep 2; kill -KILL -- -$APP 2>/dev/null
 [ ${#AUDIO[@]} = 0 ] || kill -INT "${AUDIO[@]}" 2>/dev/null
+kill "${RADIO[@]}" 2>/dev/null
 kill $KWIN; wait $KWIN 2>/dev/null
 exit 0

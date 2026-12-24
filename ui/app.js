@@ -1,7 +1,10 @@
 "use strict";
 // The program answers at /api; opened as a plain file, the page shows demo.json.
 const $ = s => document.querySelector(s);
-const NAMES = { pc: "PC", ps2: "PlayStation 2" };
+const NAMES = { pc: "PC", ps1: "PlayStation", ps2: "PlayStation 2", ps3: "PlayStation 3", n64: "Nintendo 64", switch: "Nintendo Switch" };
+// Those the player wants to see: System > Platforms.
+const visible = () => Object.keys(NAMES).filter(p => !(ui.hidden || []).includes(p));
+const about_ = p => (ui.platforms || []).find(c => c.id === p) || { engine: "Emulator", states: false };
 const NEEDS = {
   "steam": "Protected by Steam: needs the Steam program",
   "maybe-steam": "Uses Steam features: may start without Steam",
@@ -9,7 +12,7 @@ const NEEDS = {
   "anti-cheat": "Has anti-cheat: online play may not work",
 };
 const SORTS = ["name", "platform", "decade", "last played"];
-let session = null, held = null, last = null, games = [], shown = [], at = 0, platform = "all", sort = "name", view = "flow", menuAt = 0, open = null, busy = false;
+let session = null, held = null, last = null, every = [], games = [], shown = [], at = 0, platform = "all", sort = "name", view = "flow", menuAt = 0, open = null, busy = false;
 
 const api = (path, args) => fetch(`api/${path}?${new URLSearchParams(args)}`).then(async r => {
   if (!r.ok) throw new Error(await r.text() || "Korogame did not answer");
@@ -38,7 +41,8 @@ function rebuild() {
     (sort === "last played" ? played(a) - played(b) : sort === "platform" ? a.platform.localeCompare(b.platform) : sort === "decade" ? (decade(a) ?? 9999) - (decade(b) ?? 9999) : 0)
     || key(a).localeCompare(key(b), undefined, { numeric: true }));
   at = Math.max(0, shown.findIndex(g => g.id === keep));
-  $("#platforms").replaceChildren(...["all", ...Object.keys(NAMES)].map(p => {
+  if (platform !== "all" && !visible().includes(platform)) platform = "all";
+  $("#platforms").replaceChildren(...["all", ...visible()].map(p => {
     const b = el("button", p === platform ? "on" : "", p === "all" ? "All games" : NAMES[p]);
     b.onclick = () => { platform = p; rebuild(); };
     return b;
@@ -78,16 +82,18 @@ function place() {
 const about = g => [NAMES[g.platform], g.year, g.region].filter(Boolean).join("  ·  ");
 
 function hints() {
-  const list = sheet ? [["A", sheet.edit ? "Save with Enter" : "Change"], ["B", "Back"]] : skinsOpen() ? [["A", "Use"], ["B", "Close"]] : coresOpen() ? [["A", "Select"], ...(building || !ready() ? [] : [["B", "Back"]])] : open ? [["A", "Select"], ["B", paused(open) ? "Korogame menu" : "Back"]]
-    : screen === "home" ? [["A", "Select"], ["X", "Skins"], ["Y", "My games"], ["LB RB", "Section"], ["Start", "Cores"], ["F11", "Window or full screen"]]
+  const list = testing ? [["B", "Hold to leave"]] : typing() ? [["A", "Letter"], ["X", "Delete"], ["Y", "Space"], ["LB", "Capitals"], ["Start", "Done"], ["B", "Cancel"]] : sheet ? [["A", "Change"], ["B", "Back"]] : skinsOpen() ? [["A", "Use"], ["B", "Close"]] : coresOpen() ? [["A", "Select"], ...(building || !ready() ? [] : [["B", "Back"]])] : open ? [["A", "Select"], ["B", paused(open) ? "Korogame menu" : "Back"]]
+    : screen === "home" ? [["A", "Select"], ["X", "Skins"], ["Y", "My games"], ["LB RB", "Section"], ["Start", "Cores"], ["F11", "Full screen"]]
     : [["A", "Open"], ["B", "Home"], ["X", "Sort: " + sort], ["Y", view === "flow" ? "Icons" : "Cover flow"], ["LB RB", "Platform"]];
   $("#hints").replaceChildren(...list.map(([k, t]) => { const s = el("span", `key-${k.replace(" ", "-")}`); s.append(...k.split(" ").map(k => {
     const p = kit.own(`button-${k}`);
     return p ? Object.assign(el("img", "button"), { src: p, alt: k }) : el("b", k, k);
-  }), t); return s; }));
+  }), t); return s; }), el("div", "players"));
+  drawPlayers();
 }
 
 function openDisc(g) {
+  $("#work").hidden = true;
   open = g; menuAt = 0; busy = false;
   const d = $("#disc"), cd = el("div", "cd");
   if (g.cover) cd.style.backgroundImage = `url("${g.cover}")`;
@@ -98,9 +104,9 @@ function openDisc(g) {
   $("#status").textContent = (g.needs || []).map(n => g.steam && /steam/.test(n) ? "Starts through Steam" : NEEDS[n]).join(". ");
   const running = session && session.id === g.id, p = paused(g);
   const items = p && !running ? [["Continue", () => goOn(g)], ["Korogame menu", closeDisc], ["Quit game", () => quitPc(g)], ["Proton settings", () => act("settings", g)]]
-    : running ? [["Continue", () => goOn(g)], ["Korogame menu", closeDisc], ["Save here", () => game("save")], ["Load last save", () => game("load")],
-    ["Restart", () => game("reset")], ["Quit game", async () => { await api("forget-spot", { id: g.id }).catch(() => {}); game("stop"); }]] : [["Play", () => play(g)], [g.platform === "pc" ? "Proton settings" : "PCSX2 settings", () => act("settings", g)],
-    [g.platform === "pc" ? "Game environment" : "Save states and memory cards", () => act("data", g)], ["Change cover", () => act("cover", g)]];
+    : running ? [["Continue", () => goOn(g)], ["Korogame menu", closeDisc], ...(about_(g.platform).states ? [["Save here", () => game("save")], ["Load last save", () => game("load")]] : []),
+    ["Controllers", () => openSheet("pads")], ...(g.platform === "switch" ? [] : [["Restart", () => game("reset")]]), ["Quit game", async () => { await api("forget-spot", { id: g.id }).catch(() => {}); game("stop"); }]] : [["Play", () => play(g)], [g.platform === "pc" ? "Proton settings" : `${about_(g.platform).engine} settings`, () => act("settings", g)],
+    [g.platform === "pc" ? "Game environment" : g.platform === "ps2" ? "Save states and memory cards" : "Saved games and files", () => act("data", g)], ["Change cover", () => act("cover", g)]];
   actions(items);
   document.body.classList.add("menu");
   d.hidden = false; d.className = "";
@@ -109,7 +115,7 @@ function openDisc(g) {
   if (p) $("#status").textContent = p.frozen ? "Paused" : "Still running: this game is not paused";
   showStill(p);
   if (p) return;
-  if (g.platform === "ps2") api("spot", { id: g.id }).then(({ time }) => {
+  if (about_(g.platform).states) api("spot", { id: g.id }).then(({ time }) => {
     if (!time || open !== g || busy) return;
     const when = new Date(time).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
     actions([["Continue where you left", () => play(g, true, true)], ["Play from the start", () => play(g)], ...items.slice(1)]);
@@ -138,9 +144,12 @@ const game = what => api("game", { do: what }).catch(e => { $("#status").textCon
 // Called by the program: the PS2 game ended.
 let gone = null;
 window.korogameSession = () => {
+  waiting = false;
   const was = session;
   session = null;
+  const why = failure; failure = "";
   if (gone) { gone(); gone = null; } // it made room for another one, whose menu stays
+  else if (why && open) { busy = false; $("#disc").className = "open"; $("#status").textContent = why; sound("error"); }
   else if (!was || open && open.id === was.id) closeDisc();
   drawHome();
 };
@@ -148,6 +157,7 @@ window.korogameSession = () => {
 // ---- Paused games: at most one of each platform. The program calls this when its picture is ready.
 const paused = g => g && [session, held].find(p => p && p.id === g.id);
 window.korogameStandby = async p => {
+  waiting = false;
   const g = games.find(g => g.id === p.id);
   if (p.platform === "pc") held = p; else session = p;
   last = p;
@@ -200,15 +210,23 @@ async function quitPc(g) {
   drawHome();
   if (open === g) openDisc(g);
 }
-// A PS2 game keeps its exact spot on the disk. A PC game can only stay in memory.
+// Most console games keep their exact spot on the disk. The others were asked about before.
 async function makeRoom(g) {
   if (!session || session.id === g.id) return;
   $("#status").textContent = `Keeping your spot in ${session.title}`;
   const ended = new Promise(ok => { gone = ok; });
-  await api("game", { do: "park" });
+  await api("game", { do: about_(session.platform).states ? "park" : "stop" });
   await ended;
 }
-window.korogameError = text => { if (open) $("#disc").className = "open", $("#status").textContent = text; };
+let failure = "", waiting = false; // for the first picture of a console game
+// The emulator compiles shaders or the game's program before the first picture.
+window.korogameProgress = p => {
+  if (!open) return;
+  const w = $("#work");
+  w.max = p.total; w.value = p.done; w.hidden = p.done >= p.total;
+  $("#status").textContent = `${p.text.replace(/[.\s]+$/, "")}: ${p.done} of ${p.total}${p.total > 200 ? ". Only the first start takes this long" : ""}`;
+};
+window.korogameError = text => { waiting = false; failure = `Could not start: ${text}`; if (open) $("#disc").className = "open", $("#status").textContent = failure; };
 
 // Programs that must be there first. Known to run anyway: no question.
 const LAUNCHERS = { "steam": "the Steam program", "ea-app": "the EA app", "ubisoft": "Ubisoft Connect", "rockstar": "the Rockstar launcher" };
@@ -252,7 +270,7 @@ async function windowsSaves(g, start) {
 }
 let progressTimer = 0;
 async function play(g, sure, spot) {
-  if (busy) return;
+  if (busy || waiting) return;
   if (held && held.id !== g.id) {
     const other = games.find(x => x.id === held.id), back = [`Back to ${held.title}`, () => openDisc(other)];
     if (g.platform === "pc") {
@@ -266,6 +284,12 @@ async function play(g, sure, spot) {
       return actions([["Start anyway", () => play(g, "tight", spot)], back, ["Back", () => openDisc(g)]]);
     }
   }
+  if (session && session.id !== g.id && g.platform !== "pc" && !about_(session.platform).states && sure !== "drop") {
+    const other = games.find(x => x.id === session.id);
+    $("#status").textContent = `${session.title} is paused, and ${about_(session.platform).engine} cannot keep its spot: what you did not save in it is lost when it closes.`;
+    sound("error");
+    return actions([[`Back to ${session.title}`, () => openDisc(other)], ["Quit it and play this", () => play(g, "drop", spot)], ["Back", () => openDisc(g)]]);
+  }
   const missing = g.works ? [] : (g.needs || []).filter(n => !(g.steam && n === "steam" || g.ubisoft && n === "ubisoft")).map(n => LAUNCHERS[n]).filter(Boolean);
   if (missing.length && !sure) {
     $("#status").textContent = `This copy asks for ${missing.join(" and ")}, which Korogame does not have. It will probably stop with an error${g.needs.includes("anti-cheat") ? ", and its anti-cheat may refuse Linux" : ""}.`;
@@ -274,12 +298,12 @@ async function play(g, sure, spot) {
   }
   if (g.platform === "pc" && !await windowsSaves(g, () => play(g, sure, spot))) return;
   if (open !== g) return;
-  busy = true;
+  busy = true; failure = "";
   try {
     if (g.steam) {
-      const s = await api("steam");
-      $("#status").textContent = s.signed_in ? "" : s.running ? "Waiting for Steam: sign in to its window" : "Starting Steam. The first time, it asks you to sign in";
-      if (!s.signed_in) await api("steam", { do: "ready" });
+      const s = await api("steam", { id: g.id });
+      $("#status").textContent = !s.library ? "Steam restarts once, so that it finds this game and its DLC" : s.signed_in ? "" : s.running ? "Waiting for Steam: sign in to its window" : "Starting Steam. The first time, it asks you to sign in";
+      if (!s.signed_in || !s.library) await api("steam", { do: "ready", id: g.id });
     }
     await makeRoom(g);
     sound("close");
@@ -291,6 +315,7 @@ async function play(g, sure, spot) {
     $("#status").textContent = "";
     recent = [g.id, ...recent.filter(id => id !== g.id)];
     if (g.platform === "pc") $("#disc").className = "open"; // it has its own window
+    else waiting = !failure;
   } catch (e) {
     sound("error");
     $("#disc").className = "open";
@@ -298,6 +323,7 @@ async function play(g, sure, spot) {
   }
   clearInterval(progressTimer);
   busy = false;
+  if (failure) $("#disc").className = "open", $("#status").textContent = failure;
 }
 
 function step(d) {
@@ -306,7 +332,7 @@ function step(d) {
 }
 const columns = () => view === "grid" ? getComputedStyle($("#shelf")).gridTemplateColumns.split(" ").length : 1;
 // The program turns controller buttons into the same names.
-const route = name => name === "guide" ? resumeLast() : sheet ? sheetInput(name) : skinsOpen() ? skinInput(name) : coresOpen() ? coreInput(name) : screen === "home" && !open ? homeInput(name) : ({
+const route = name => name === "guide" ? testing || resumeLast() : testing ? null : typing() ? boardInput(name) : sheet ? sheetInput(name) : skinsOpen() ? skinInput(name) : coresOpen() ? coreInput(name) : screen === "home" && !open ? homeInput(name) : ({
   left: () => open || step(-1), right: () => open || step(1),
   up: () => step(open ? -1 : -columns()), down: () => step(open ? 1 : columns()),
   a: () => open ? $("#actions").children[menuAt].click() : shown[at] && openDisc(shown[at]),
@@ -318,8 +344,9 @@ const route = name => name === "guide" ? resumeLast() : sheet ? sheetInput(name)
 })[name]?.();
 // Every button goes through here, so each skin gets the same sounds without doing anything.
 const place3 = () => [screen, open?.id, sheet?.name, !!sheet?.browse, skinsOpen(), coresOpen(), view, sort].join();
-const spot = () => [where, chosen[homeList[where]?.id], at, platform, menuAt, sheet?.at, skinAt, coreAt].join();
-window.korogameInput = name => {
+const spot = () => [where, chosen[homeList[where]?.id], at, platform, menuAt, sheet?.at, skinAt, coreAt, keyAt].join();
+window.korogameInput = (name, player) => {
+  if (player) lit(player);
   if (!$("#boot").hidden) return endBoot();
   const page = where, a = place3(), b = spot(), tray = open;
   route(name);
@@ -362,7 +389,7 @@ function endBoot() {
   setTimeout(() => { b.hidden = true; }, 450);
 }
 function turn(d) {
-  const all = ["all", ...Object.keys(NAMES)];
+  const all = ["all", ...visible()];
   if (!open) platform = all[(all.indexOf(platform) + d + all.length) % all.length], rebuild();
 }
 const KEYS = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down", Enter: "a", Escape: "b", Backspace: "b", x: "x", y: "y", c: "start", PageUp: "lb", PageDown: "rb" };
@@ -371,6 +398,7 @@ addEventListener("keydown", e => {
     if (e.key === "Enter" || e.key === "Escape") { e.preventDefault(); endEdit(e.key === "Enter"); }
     return;
   }
+  if (testing) { if (e.key === "Escape") closeTester(); return; }
    if (KEYS[e.key]) { e.preventDefault(); korogameInput(KEYS[e.key]); } });
 addEventListener("wheel", e => { if (view === "flow" && screen === "library" && !open && !sheet && !coresOpen()) step(Math.sign(e.deltaY)); });
 
@@ -378,7 +406,9 @@ addEventListener("wheel", e => { if (view === "flow" && screen === "library" && 
 let cores = [], coreAt = 0, building = null, queue = [], newest = {};
 const LINES = 400; // on screen; the whole output is in the log files
 const coresOpen = () => !$("#cores").hidden;
-const ready = () => cores.length > 0 && cores.every(c => c.ready);
+const shownCores = () => cores.filter(c => visible().includes(c.id));
+// One core is enough to play; the others can be built any time.
+const ready = () => cores.some(c => c.ready);
 
 function showCores() {
   $("#cores").hidden = false;
@@ -394,18 +424,21 @@ function hideCores() {
 }
 function drawCores() {
   const button = (text, run) => { const b = el("button", "", text); b.onclick = run; return b; };
-  const missing = cores.filter(c => !c.ready);
+  const missing = shownCores().filter(c => !c.ready);
   const all = el("div", "all");
   if (building) all.append(button("Stop", () => { queue = []; api("build-stop"); }));
-  else if (missing.length > 1) all.append(button("Build all cores", () => { queue = missing.slice(1); build(missing[0]); }));
-  else if (!missing.length) all.append(button("Go to Korogame", hideCores));
-  $("#core-list").replaceChildren(all, ...cores.map(c => {
+  else {
+    if (ready()) all.append(button("Go to Korogame", hideCores));
+    if (missing.length > 1) all.append(button("Build all cores", () => { queue = missing.slice(1); build(missing[0]); }));
+  }
+  $("#core-list").replaceChildren(all, ...shownCores().map(c => {
     const now = building === c.id, next = queue.some(q => q.id === c.id);
     const card = el("article", `core ${c.id}${c.ready && !now ? " ready" : ""}${now ? " now" : ""}`);
-    card.append(el("h3", "", c.name), el("p", "", now ? "Building" : next ? "Next" : c.ready ? `${c.engine} ${c.version}  ·  Ready` : `${c.engine}  ·  Not built yet`));
+    card.append(el("h3", "", c.name), el("p", "", now ? "Building" : next ? "Next" : c.ready ? c.missing ? `${c.engine} ${c.version}  ·  Needs files from your console` : `${c.engine} ${c.version}  ·  Ready` : `${c.engine}  ·  Not built yet`));
     if (!building) {
       const update = c.ready && newest[c.id] && newest[c.id] !== c.version;
       if (update) card.append(button(`Update to ${newest[c.id]}`, () => build(c, { version: newest[c.id] })));
+      if (c.missing) card.append(button("Import files", () => { hideCores(); openSheet(`import-${c.id}`); }));
       card.append(button(c.ready ? "Rebuild from scratch" : "Build", () => build(c, c.ready ? { version: c.version, clean: 1 } : {})));
     }
     return card;
@@ -416,7 +449,7 @@ const coreButtons = () => [...document.querySelectorAll("#core-list button")];
 function markCores() {
   const all = coreButtons();
   coreAt = Math.min(Math.max(coreAt, 0), all.length - 1);
-  all.forEach((b, i) => b.classList.toggle("on", i === coreAt));
+  all.forEach((b, i) => { b.classList.toggle("on", i === coreAt); if (i === coreAt) b.scrollIntoView({ block: "nearest" }); });
 }
 const coreInput = name => ({
   up: () => { coreAt--; markCores(); }, down: () => { coreAt++; markCores(); },
@@ -570,18 +603,23 @@ function sections() {
         : last ? { ...item(last), id: "tray", text: "Open tray", sub: last.title, tray: true } : { id: "tray", text: "Open tray", sub: "Choose a game", icon: "disc", tray: true, run: () => library("all", "name") },
       shelf("all", "My games", "all", "name", "grid"), shelf("recent", "Last played", "all", "last played", "clock"),
       ...mixed(list).filter(g => !stopped.includes(g)).slice(0, 6 - stopped.length).map(item)] },
-    ...Object.keys(NAMES).map(p => ({ id: p, name: NAMES[p], items: [
-      shelf("all", p === "ps2" ? "All PS2 games" : `All ${NAMES[p]} games`, p, "name", "grid"), p === "pc" ? { id: "add", text: "Add a game", sub: "Portable or already installed", icon: "plus", run: () => openSheet("add") }
-        : { id: "settings", text: "PCSX2 settings", sub: "For all PlayStation 2 games", icon: "pad", run: () => openSheet("ps2") },
+    ...visible().map(p => ({ id: p, name: NAMES[p], items: [
+      shelf("all", p === "pc" ? "All PC games" : "All games", p, "name", "grid"), p === "pc" ? { id: "add", text: "Add a game", sub: "Portable or already installed", icon: "plus", run: () => openSheet("add") }
+        : { id: "settings", text: `${about_(p).engine} settings`, sub: `For all ${NAMES[p]} games`, icon: "pad", run: () => openSheet(p) },
+      ...(p !== "pc" && about_(p).imports ? [{ id: "import", text: "Import files", sub: cores.find(c => c.id === p)?.missing ? "Something is still missing" : "Everything is here", icon: "chip", run: () => openSheet(`import-${p}`) }] : []),
+      ...(p !== "pc" && !list.some(g => g.platform === p) ? [{ id: "add", text: "Add games", sub: "A folder with your games", icon: "plus", run: () => openSheet("add") }] : []),
       ...cores.filter(c => c.id === p).map(core), ...list.filter(g => g.platform === p).slice(0, 6).map(item)] })),
     { id: "system", name: "System", items: [
       { id: "cores", text: "Cores", sub: ready() ? "Everything is ready" : "Something is not built yet", icon: "chip", run: showCores },
       { id: "skins", text: "Skins", sub: skins.find(s => s.id === skin)?.name || "", icon: "brush", run: showSkins },
       { id: "steam", text: "Steam", sub: "For games that need it", icon: "disc", run: () => openSheet("steam") },
-      ...(ui.padRefused ? [{ id: "pad", text: "Controller", sub: "Connected, but Linux cannot read it", icon: "pad", run: () => say(PAD_HELP) }] : []),
+      { id: "pads", text: "Controllers", sub: ui.padRefused ? "One is connected, but Linux cannot read it" : players.length ? `${players.length} connected. Test, order, Bluetooth` : "Test, order, Bluetooth", icon: "pad", run: () => { openSheet("pads").then(() => ui.padRefused && say(PAD_HELP)); } },
+      { id: "bluetooth", text: "Bluetooth", sub: "Connect a controller", icon: "pad", run: () => openSheet("bluetooth") },
+      { id: "wifi", text: "Wi-Fi", sub: "Networks and passwords", icon: "globe", run: () => openSheet("wifi") },
+      { id: "platforms", text: "Platforms", sub: ui.hidden?.length ? `${ui.hidden.length} hidden` : "Choose what is shown", icon: "grid", run: () => openSheet("platforms") },
       { id: "saves", text: "Save games", sub: "Export, import, and saves from Windows", icon: "save", run: () => openSheet("saves") },
       { id: "sound", text: "Sounds", sub: ["Off", "Quiet", "On"][ui.sound ?? 2], icon: "note", run: () => { ui.sound = ((ui.sound ?? 2) + 2) % 3; api("ui", { sound: ui.sound }); drawHome(); } },
-      { id: "add", text: "Add a game", sub: "PC, PlayStation 2 or a Steam library", icon: "plus", run: () => openSheet("add") },
+      { id: "add", text: "Add a game", sub: "PC, Steam or a console", icon: "plus", run: () => openSheet("add") },
       { id: "window", text: "Window or full screen", sub: "Also with F11", icon: "window", run: () => api("window", { do: "full" }) },
       { id: "quit", text: "Close Korogame", sub: ui.session ? "Back to the login screen" : "Back to the desktop", icon: "power", run: () => api("window", { do: "quit" }) }] },
   ];
@@ -634,7 +672,7 @@ function move(x, y) {
 }
 const homeInput = name => ({
   left: () => move(-1, 0), right: () => move(1, 0), up: () => move(0, -1), down: () => move(0, 1),
-  lb: () => go(where - 1), rb: () => go(where + 1),
+  lb: () => go((where + homeList.length - 1) % homeList.length), rb: () => go((where + 1) % homeList.length),
   a: () => homeList[where]?.items.find(i => i.id === chosen[homeList[where].id])?.run(),
   b: () => go(0), x: showSkins, y: () => library("all", sort), start: showCores,
 })[name]?.();
@@ -711,6 +749,20 @@ async function openSheet(name, id, over) {
     drawSheet();
   } catch (e) { say(e.message); }
 }
+// Menus that change by themselves, such as the list of Wi-Fi networks. The chosen row stays chosen.
+setInterval(async () => {
+  const s = sheet;
+  if (!s || !s.data.live || s.edit || s.ask !== undefined || s.browse || s.working || testing || document.body.classList.contains("asleep")) return;
+  const now = await api("sheet", sheetArgs()).catch(() => null);
+  if (!now || sheet !== s || s.edit || s.ask !== undefined || s.working || JSON.stringify(now) === JSON.stringify(s.data)) return;
+  const row = s.data.rows[s.at], i = now.rows.findIndex(r => r.key === row?.key && r.label === row?.label), top = $("#sheet-rows").scrollTop;
+  s.data = now;
+  if (i >= 0) s.at = i;
+  const note = $("#sheet-note").textContent;
+  drawSheet();
+  $("#sheet-rows").scrollTop = top;
+  $("#sheet-note").textContent = note;
+}, 2000);
 function closeSheet() {
   if (sheet.edit || sheet.ask !== undefined) { sheet.edit = false; sheet.ask = undefined; return drawSheet(); }
   if (sheet.browse) { sheet.browse = null; sheet.at = sheet.from; return drawSheet(); }
@@ -757,21 +809,24 @@ function drawSheet() {
       p.onerror = () => { p.remove(); b.classList.add("none"); };
       b.append(p, el("strong", "", r.label), el("small", "", r.sub));
     } else b.append(el("span", "", s.ask === i ? `${r.label}? Press again to do it` : r.label));
+    if (r.kind === "action" && r.shown) b.append(el("b", "", r.shown));
     if (r.kind === "choice") b.append(el("b", "", (r.options.find(o => o[0] === r.value) || r.options[0])[1]));
     if (r.kind === "file") b.append(el("b", "", r.value || "Choose"));
     if (r.kind === "text") {
       if (s.edit && s.at === i) {
         const input = el("input");
         input.value = r.value;
+        input.autocomplete = "off"; input.spellcheck = false;
         b.append(input);
         requestAnimationFrame(() => input.focus());
-      } else b.append(el("b", "", r.value || "None"));
+      } else b.append(el("b", "", r.shown || r.value || "None"));
     }
     b.onclick = () => { if (s.edit) return; if (s.at !== i) s.ask = undefined; s.at = i; markSheet(); runRow(1); };
     b.onmouseenter = () => { if (!s.edit && s.ask === undefined) { s.at = i; markSheet(false); } };
     return b;
   }));
   markSheet(); hints();
+  drawBoard();
 }
 function markSheet(scroll = true) {
   [...$("#sheet-rows").children].forEach((b, i) => {
@@ -781,7 +836,12 @@ function markSheet(scroll = true) {
   $("#sheet-help").textContent = sheetRows()[sheet.at]?.help || "";
 }
 async function change(key, value) {
-  say(key === "search" ? "Searching" : key === "found" ? "Fetching the cover" : "Working");
+  const s = sheet;
+  s.working = true;
+  try { await change_(key, value); } finally { s.working = false; }
+}
+async function change_(key, value) {
+  say(/^(pair|on|join|hidden):/.test(key) ? "Connecting. This can take a moment" : key === "search" ? "Searching" : key === "found" ? "Fetching the cover" : "Working");
   try {
     const r = await api("set", sheetArgs({ key, value }));
     if (r.added !== undefined) return added(r.added);
@@ -791,10 +851,12 @@ async function change(key, value) {
       drawSheet(); say(r.note); sound("ready");
       return reload();
     }
-    if (key === "remove") { games = games.filter(g => g.id !== sheet.id); sheet.over = null; closeSheet(); closeDisc(); return korogameLoad(games); }
+    if (key === "remove") { const rest = every.filter(g => g.id !== sheet.id); sheet.over = null; closeSheet(); closeDisc(); return korogameLoad(rest); }
     if (r.name) { sheet = { name: r.name, data: r.sheet, at: 0, over: sheet }; sheet.over.browse = null; } else sheet.data = r.sheet;
     drawSheet();
     say(r.note);
+    if (sheet.name === "platforms") { ui = { ...ui, ...await api("ui") }; show(every); }
+    if (sheet.name.startsWith("import-")) { cores = await api("cores"); drawHome(); api("scan").then(korogameLoad).catch(() => {}); }
     if (sheet.name === "cover" || key === "works" || key === "recommended") reload();
   } catch (e) { drawSheet(); say(e.message); }
 }
@@ -834,8 +896,9 @@ function runRow(d) {
   else if (r.kind === "pick") pick(r.path);
   else if (r.kind === "cover") change(r.key, r.value);
   else if (r.kind === "file") browse(r.from);
-  else if (r.kind === "open") openSheet(r.sheet, r.sheet === "ps2" ? undefined : sheet.id, sheet);
-  else if (r.kind === "text") { sheet.edit = true; drawSheet(); }
+  else if (r.kind === "open") openSheet(r.sheet, NAMES[r.sheet] || /^(import-|pads|bluetooth|wifi)/.test(r.sheet) ? undefined : sheet.id, sheet);
+  else if (r.kind === "tester") openTester();
+  else if (r.kind === "text") { sheet.edit = true; keyAt = 13; drawSheet(); }
   else if (r.kind === "choice") {
     const i = r.options.findIndex(o => o[0] === r.value);
     change(r.key, r.options[(i + d + r.options.length) % r.options.length][0]);
@@ -849,7 +912,7 @@ function gridMove(x, y) {
   const n = across(), i = sheet.at;
   page(x ? (i ? x : 0) : y > 0 ? (i ? n : 1) : i > n ? -n : -i);
 }
-const sheetInput = name => sheet.edit ? name === "b" && closeSheet() : across() && { left: 1, right: 1, up: 1, down: 1 }[name] ? gridMove({ left: -1, right: 1 }[name] || 0, { up: -1, down: 1 }[name] || 0) : ({
+const sheetInput = name => across() && { left: 1, right: 1, up: 1, down: 1 }[name] ? gridMove({ left: -1, right: 1 }[name] || 0, { up: -1, down: 1 }[name] || 0) : ({
   up: () => page(-1), down: () => page(1), lb: () => page(-8), rb: () => page(8),
   left: () => sheetRows()[sheet.at]?.kind === "choice" && runRow(-1), right: () => sheetRows()[sheet.at]?.kind === "choice" && runRow(1),
   a: () => runRow(1), b: closeSheet,
@@ -859,6 +922,142 @@ function endEdit(save) {
   sheet.edit = false;
   if (save) change(row.key, value); else drawSheet();
 }
+// ---- Writing with a controller. A real keyboard works at the same time.
+const ROWS = ["1234567890-_", "qwertyuiop@.", "asdfghjkl:/'", "zxcvbnm,!?#&", "$%+=*~^()[]{", "};\"\\|<>` "];
+let keyAt = 13, capitals = false;
+const typing = () => !!(sheet && sheet.edit);
+const letters = () => ROWS.join("").split("").map(c => capitals ? c.toUpperCase() : c);
+function drawBoard() {
+  const b = $("#board");
+  b.hidden = !typing();
+  if (b.hidden) return;
+  b.replaceChildren(...[...letters(), "ABC", "Delete", "Done"].map((c, i) => {
+    const k = el("button", (c.length > 1 ? "wide " : "") + (i === keyAt ? "on" : ""), c === " " ? "Space" : c);
+    k.tabIndex = -1;
+    k.onmousedown = e => e.preventDefault(); // the field keeps the keyboard
+    k.onclick = () => { keyAt = i; press(); };
+    return k;
+  }));
+}
+function type(change) {
+  const i = $("#sheet-rows input");
+  if (!i) return;
+  i.value = change(i.value);
+  i.setSelectionRange?.(i.value.length, i.value.length);
+}
+function press() {
+  const n = letters().length, all = letters();
+  if (keyAt < n) type(v => v + all[keyAt]);
+  else if (keyAt === n) capitals = !capitals;
+  else if (keyAt === n + 1) type(v => [...v].slice(0, -1).join(""));
+  else return endEdit(true);
+  drawBoard();
+}
+function boardInput(name) {
+  const n = letters().length, W = 12, row = Math.floor(keyAt / W), last = Math.ceil(n / W);
+  const go = i => { keyAt = i; drawBoard(); };
+  ({
+    left: () => go(keyAt >= n ? Math.max(n, keyAt - 1) : keyAt % W ? keyAt - 1 : Math.min(keyAt + W - 1, n - 1)),
+    right: () => go(keyAt >= n ? Math.min(n + 2, keyAt + 1) : (keyAt + 1) % W && keyAt + 1 < n ? keyAt + 1 : row * W),
+    up: () => go(keyAt >= n ? Math.min(n - 1, (last - 1) * W + (keyAt - n) * 4 + 1) : keyAt >= W ? keyAt - W : n + Math.floor(keyAt / 4)),
+    down: () => go(keyAt >= n ? (keyAt - n) * 4 + 1 : keyAt + W < n ? keyAt + W : row < last - 1 ? n - 1 : n + Math.floor((keyAt % W) / 4)),
+    a: press, x: () => type(v => [...v].slice(0, -1).join("")), y: () => type(v => v + " "),
+    lb: () => { capitals = !capitals; drawBoard(); }, rb: () => { capitals = !capitals; drawBoard(); },
+    start: () => endEdit(true), b: closeSheet,
+  })[name]?.();
+}
+
+// ---- Players: their numbers at the bottom light up when they press something.
+let players = [];
+const lights = {};
+function drawPlayers() {
+  $("#hints .players")?.replaceChildren(...players.map(p => {
+    const c = el("span", `player p${p.player}${lights[p.player] > Date.now() ? " lit" : ""}`);
+    c.title = p.name; c.append(kit.icon("pad"), el("strong", "", String(p.player)));
+    return c;
+  }));
+}
+function lit(n) {
+  lights[n] = Date.now() + 350;
+  if (!players.some(p => p.player === n)) lookPads();
+  drawPlayers();
+  setTimeout(drawPlayers, 380);
+}
+async function lookPads() {
+  if (window.KOROGAME_DEMO) return;
+  const { pads } = await api("pads").catch(() => ({ pads: players }));
+  const names = l => l.map(p => p.player + p.name).join();
+  if (names(pads) === names(players)) return;
+  const before = players;
+  players = pads;
+  drawPlayers();
+  if (before !== null && looked) for (const p of pads) if (!before.some(b => b.player === p.player && b.name === p.name)) say(`${p.name} is player ${p.player}`);
+  looked = true;
+}
+let looked = false;
+setInterval(() => document.body.classList.contains("asleep") || testing || lookPads(), 2500);
+
+// ---- The test: every controller as a picture, moving with what is pressed.
+let testing = 0, holding = 0;
+// name, x, y, width, height, colour while it is not pressed: in a field of 300 x 200
+const PAD = [["lb", 52, 24, 52, 11], ["rb", 196, 24, 52, 11], ["back", 122, 72, 12, 12], ["guide", 138, 48, 24, 24], ["start", 166, 72, 12, 12],
+  ["y", 217, 53, 18, 18, "#d99a00"], ["x", 199, 71, 18, 18, "#1f62b8"], ["b", 235, 71, 18, 18, "#c8322b"], ["a", 217, 89, 18, 18, "#3d9b1f"],
+  ["up", 104, 108, 14, 14], ["down", 104, 136, 14, 14], ["left", 90, 122, 14, 14], ["right", 118, 122, 14, 14]];
+function openTester() {
+  $("#tester").hidden = false;
+  holding = 0;
+  const run = async () => {
+    const { pads } = await api("pads").catch(() => ({ pads: [] }));
+    if (!testing) return;
+    drawTester(pads);
+    // Held for a second: a short press is part of the test.
+    if (pads.some(p => p.pressed.includes("b"))) { holding ||= Date.now(); if (Date.now() - holding > 1000) return closeTester(); } else holding = 0;
+    testing = setTimeout(run, 50);
+  };
+  testing = setTimeout(run, 0);
+  hints();
+}
+function closeTester() {
+  clearTimeout(testing);
+  testing = 0;
+  $("#tester").hidden = true;
+  hints();
+}
+// Made once for each controller; afterwards only colours and places change.
+function testerCard(p) {
+  const card = el("article"), field = el("div", "field"), part = {};
+  const add = (n, x, y, w, h, color) => {
+    const e = part[n] = el("i", "", /^[abxy]$/.test(n) ? n.toUpperCase() : "");
+    Object.assign(e.style, { left: `${x / 3}%`, top: `${y / 2}%`, width: `${w / 3}%`, height: `${h / 2}%`, borderRadius: /^(up|down|left|right|lt|rt)$/.test(n) ? "10%" : "99em", background: color || "" });
+    field.append(e);
+    return e;
+  };
+  add("body", 14, 38, 272, 118, "#2c3438").style.borderRadius = "24% / 50%";
+  add("lt", 52, 4, 52, 12); add("rt", 196, 4, 52, 12);
+  part.lt.append(el("u")); part.rt.append(el("u"));
+  add("left-well", 56, 60, 40, 40, "#14181a"); add("right-well", 168, 108, 40, 40, "#14181a");
+  add("ls", 64, 68, 24, 24); add("rs", 176, 116, 24, 24);
+  PAD.forEach(b => add(...b));
+  card.append(el("h2", "", `Player ${p.player}`), el("p", "", p.name), field);
+  card.pieces = part; // "part" is taken in web pages
+  return card;
+}
+function drawTester(pads) {
+  const t = $("#tester"), who = pads.map(p => p.player + p.name).join();
+  if (t.who !== who || !t.children.length) {
+    t.who = who;
+    t.replaceChildren(...pads.length ? pads.slice(0, 4).map(testerCard) : [el("h2", "", "No controller is connected"), el("p", "", "Switch one on, or press Escape")]);
+  }
+  pads.slice(0, 4).forEach((p, i) => {
+    const part = t.children[i].pieces, [lx, ly, lt, rx, ry, rt, hx, hy] = p.axes;
+    const on = { up: hy < 0, down: hy > 0, left: hx < 0, right: hx > 0 };
+    for (const [n] of [...PAD, ["ls"], ["rs"]]) part[n].classList.toggle("on", !!on[n] || p.pressed.includes(n));
+    const move = (n, x, y, h, v) => { part[n].style.left = `${(x + h / 32768 * 9) / 3}%`; part[n].style.top = `${(y + v / 32768 * 9) / 2}%`; };
+    move("ls", 64, 68, lx, ly); move("rs", 176, 116, rx, ry);
+    part.lt.firstChild.style.width = `${lt / 2.55}%`; part.rt.firstChild.style.width = `${rt / 2.55}%`;
+  });
+}
+
 // Called by the program when a Windows game ended.
 window.korogamePc = r => {
   const g = games.find(g => g.id === r.id);
@@ -875,15 +1074,19 @@ const tick = () => {
 };
 setInterval(tick, 5000);
 let drawn = "";
-window.korogameLoad = list => {
-  const now = JSON.stringify(list);
+window.korogameLoad = list => { every = list; show(list); };
+function show(list) {
+  list = list.filter(g => visible().includes(g.platform));
+  const now = JSON.stringify([list, ui.hidden]);
   if (now === drawn) return; // nothing new: do not play the entrance again
   drawn = now;
   games = list; rebuild(); drawHome();
-};
+}
 if (window.KOROGAME_DEMO) $("#boot").hidden = true;
 if (!window.KOROGAME_DEMO) Promise.all([api("skins"), api("ui")]).then(([list, saved]) => {
   ui = saved; skins = list; recent = ui.recent;
+  if (every.length) show(every); // the games came first: now without the hidden platforms
+  lookPads();
   return useSkin(ui.skin || FIRST_SKIN);
 });
 if (!window.KOROGAME_DEMO) api("cores").then(list => { cores = list; if (!ready()) showCores(); drawHome(); return ready(); }).then(async ok => { ui = { ...await api("ui"), ...ui }; if (ok) boot(); else $("#boot").hidden = true; }).catch(() => { $("#boot").hidden = true; });

@@ -1,6 +1,6 @@
 //! Starts Windows games through umu and Proton, each in its own environment and with its own log.
 use crate::store::{Meta, Store, safe};
-use crate::{Game, Need, Platform, pc, steam};
+use crate::{Game, Need, Platform, console, pc, steam};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ pub fn prefix(store: &Store, id: &str) -> PathBuf {
     store.data.join("prefixes").join(safe(id))
 }
 pub fn log_file(store: &Store, game: &Game) -> PathBuf {
-    let name = if game.platform == Platform::Ps2 { "pcsx2".into() } else { safe(&game.id) };
+    let name = console::of(game.platform).map_or_else(|| safe(&game.id), |c| c.part.into());
     store.data.join("logs").join(format!("{name}.log"))
 }
 pub fn exe(game: &Game, meta: &Meta) -> Option<PathBuf> {
@@ -37,6 +37,10 @@ fn own_media_library(exe: Option<PathBuf>) -> bool {
     dir.into_iter().flatten().flatten().any(|f| f.file_name().eq_ignore_ascii_case("mf.dll"))
 }
 
+/// The Steam library a game is in: the folder that holds `steamapps`.
+pub fn library(game: &Game) -> Option<&Path> {
+    game.path.ancestors().find(|p| p.join("steamapps").is_dir())
+}
 /// Whether this start goes through the Steam program.
 pub fn uses_steam(game: &Game, meta: &Meta) -> bool {
     let wants = game.needs.iter().any(|n| matches!(n, Need::Steam | Need::MaybeSteam));
@@ -60,7 +64,7 @@ fn proton_with_steam(store: &Store, game: &Game, meta: &Meta) -> io::Result<Comm
     let runtime = runtime.ok_or_else(|| io::Error::other("the PC core is not complete: rebuild it in Cores"))?;
     let id = meta.steam_id.unwrap_or(0).to_string();
     let tools = format!("{}:{}", proton.display(), runtime.display());
-    let library = game.path.ancestors().find(|p| p.join("steamapps").is_dir()).unwrap_or(&game.path);
+    let library = library(game).unwrap_or(&game.path);
     let mut c = Command::new(runtime.join("_v2-entry-point"));
     c.arg("--verb=waitforexitandrun").arg("--").arg(proton.join("proton")).arg("waitforexitandrun");
     c.env("STEAM_COMPAT_DATA_PATH", &prefix)
@@ -189,7 +193,8 @@ fn user_runtime() -> Option<PathBuf> {
     let dir = PathBuf::from(format!("/run/user/{}", fs::metadata("/proc/self").ok()?.uid()));
     dir.join("systemd/private").exists().then_some(dir)
 }
-fn in_group(store: &Store, id: &str, c: Command) -> Command {
+fn in_group(store: &Store, id: &str, mut c: Command) -> Command {
+    crate::pads::only_ours(&mut c);
     let Some(runtime) = user_runtime() else { return c }; // starts all the same, but cannot be paused
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let mut g = Command::new("systemd-run");

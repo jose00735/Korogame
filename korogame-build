@@ -110,7 +110,10 @@ cmd_unmount() {
 proton_latest() {
     curl -fsSL https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1
 }
-cmd_latest() { echo "pc $(proton_latest)"; echo "ps2 $(pcsx2_latest stable)"; }
+cmd_latest() {
+    echo "pc $(proton_latest)"; echo "ps2 $(pcsx2_latest stable)"; echo "ps1 $DUCKSTATION"
+    echo "ps3 $(newest $GH/RPCS3/rpcs3)"; echo "switch $(newest $EDEN_GIT)"; echo "n64 $(newest $GH/mupen64plus/mupen64plus-core)"
+}
 
 cmd_proton() {
     local a
@@ -199,15 +202,32 @@ cmk() { # source build-name options...
     logged "$b.log" "${NINJA[@]}" -C "$b" -j "$JOBS" install || { tail -30 "$b.log"; die "$2 failed, see $b.log"; }
 }
 
+# Large downloads break off now and then.
+again() { local i; for i in 1 2 3 4 5; do "$@" && return; sleep 3; done; return 1; }
+
+# Only the folders of LLVM that are compiled: all of it is several times as large and often breaks off.
+slim_llvm() { # RPCS3's source
+    local d="$1/3rdparty/llvm/llvm" ref; ref="$(git -C "$1" rev-parse HEAD:3rdparty/llvm/llvm)" || return
+    [ "$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" = "$(realpath "$d")" ] && [ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$ref" ] && [ -f "$d/llvm/CMakeLists.txt" ] && return
+    mkdir -p "$d"; [ -e "$d/.git" ] || git -C "$d" init -q || return
+    git -C "$d" config remote.origin.url https://github.com/llvm/llvm-project.git
+    git -C "$d" config remote.origin.promisor true
+    git -C "$d" config remote.origin.partialclonefilter blob:none
+    git -C "$d" config http.version HTTP/1.1
+    git -C "$d" sparse-checkout set --no-cone '/cmake/' '/third-party/' '/libc/' '/llvm/' '!/llvm/test/' '!/llvm/unittests/' '!/llvm/docs/' '!/libc/test/' || return
+    git -C "$d" fetch -q --depth 1 --filter=blob:none origin "$ref" && git -C "$d" -c advice.detachedHead=false checkout -q "$ref"
+}
 # Clone one exact tag (or commit) into the storage image.
-src() { # url ref name
+src() { # url ref name [what to do before its parts are downloaded]
     local d="$FS/src/$3"
     [ "$(cat "$d/.korogame-ref" 2>/dev/null)" = "$2" ] && return
     rm -rf "$d"; mkdir -p "$d"
     git -C "$d" init -q
-    git -C "$d" fetch $GITQ --depth 1 "$1" "$2"
+    git -C "$d" remote add origin "$1"   # some projects name their parts relative to it
+    again git -C "$d" -c http.version=HTTP/1.1 fetch $GITQ --depth 1 origin "$2" || die "$1 could not be downloaded"
     git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD
-    git -C "$d" submodule $([ $GITQ = -q ] && echo -q) update --init --recursive --depth 1
+    [ -z "${4:-}" ] || again "$4" "$d" || die "parts of $1 could not be downloaded"
+    again git -C "$d" -c http.version=HTTP/1.1 submodule $([ $GITQ = -q ] && echo -q) update --init --recursive --depth 1 || die "parts of $1 could not be downloaded"
     echo "$2" >"$d/.korogame-ref"
 }
 
@@ -289,6 +309,195 @@ cmd_pcsx2() {
     rm -rf "$out"; mv "$out.new" "$out"
     ln -sfn "$ver" "$FS/pcsx2/current"      # older builds stay, for going back
     say "PCSX2 $ver installed"
+}
+
+# ---------------------------------------------------------------- the other consoles
+# Same way as PCSX2: the emulator's own code, with a small program from emulators/ that draws into Korogame.
+# DuckStation's last version under the GPL. Later ones may not be changed and passed on.
+DUCKSTATION=gpl-aa955b8 DUCK_REF=aa955b8ae28314ae061613f0ddf13183a98aca03
+GLIDEN64=a04081ad6a966a9413bea63a55f502e0dc98bb18
+EDEN_GIT=https://git.eden-emu.dev/eden-emu/eden.git
+NASM=2.16.03
+
+# The newest plain version: v1.2.3 or 1.2.3, nothing with -rc or the like (and not RPCS3's first one, v0.0002).
+newest() { git ls-remote --tags --refs "$1" 2>/dev/null | sed 's|.*/||' | grep -E '^v?[0-9]+(\.[0-9]+){2,}$' | sort -V | tail -1; }
+
+# begin <folder> <arguments>: reads "[version] [--clean]" into ver and CLEAN.
+begin() {
+    local a
+    for a in "$@"; do if [ "$a" = --clean ]; then CLEAN=1; else ver="$a"; fi; done
+    [ -n "$ver" ] || die "could not find a release. Check the connection"
+    mount_storage; lock; cmd_tools
+    mkdir -p "$FS/build" "$FS/deps"
+}
+# frontend <source> <name>: puts Korogame's own part next to the emulator's.
+frontend() {
+    git -C "$1" checkout -q -- .
+    rm -rf "$1/korogame"; mkdir "$1/korogame"
+    cp "$ROOT/emulators/common/"* "$ROOT/emulators/$2/"* "$1/korogame/"
+}
+# finish <folder> <version> <program>: tests the new build in $out.new, then puts it in use.
+finish() {
+    local out="$FS/$1/$2"
+    # Some of them write files as soon as they start: not into the player's home.
+    mkdir -p "$FS/build/try"
+    XDG_CONFIG_HOME="$FS/build/try" XDG_CACHE_HOME="$FS/build/try" XDG_DATA_HOME="$FS/build/try" "$out.new/$3" --version || die "the new build does not start; the installed version is untouched"
+    rm -rf "$out" "$FS/build/try"; mv "$out.new" "$out"
+    ln -sfn "$2" "$FS/$1/current"
+    say "$1 $2 installed"
+}
+# compile <source> <build> <target> options...
+compile() {
+    local s="$1" b="$FS/build/$2" target="$3"; shift 3
+    [ -z "${CLEAN:-}" ] || rm -rf "${b:?}"
+    : >"$b.log"
+    logged "$b.log" cmake -S "$s" -B "$b" -GNinja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+        -DCMAKE_EXE_LINKER_FLAGS_INIT=-fuse-ld=lld "$@" || { tail -30 "$b.log"; die "configuring failed, see $b.log"; }
+    [ -z "${CONFIGURED:-}" ] || "$CONFIGURED" "$s"
+    logged "$b.log" "${NINJA[@]}" -C "$b" -j "$JOBS" $target || { tail -40 "$b.log"; die "compiling failed, see $b.log"; }
+}
+
+duck_deps() {
+    local pin="$1/scripts/deps/build-dependencies-linux.sh" v
+    DEPS="$FS/deps/duckstation-${DUCK_REF:0:8}"
+    [ -f "$DEPS/.done" ] && return
+    v() { sed -n "s/^$1=//p" "$pin"; }
+    say "DuckStation libraries"
+    src $GH/stenzek/cpuinfo "$(v CPUINFO)" ds-cpuinfo
+    src $GH/stenzek/discord-rpc "$(v DISCORD_RPC)" ds-discord-rpc
+    src $GH/sammycage/lunasvg "$(v LUNASVG)" ds-lunasvg   # the copy it names is gone
+    src $GH/stenzek/shaderc "$(v SHADERC)" ds-shaderc
+    src $GH/stenzek/soundtouch "$(v SOUNDTOUCH)" ds-soundtouch
+    src $GH/KhronosGroup/SPIRV-Cross "$(v SPIRV_CROSS)" ds-spirv-cross
+    src $GH/ianlancetaylor/libbacktrace "$(v LIBBACKTRACE)" ds-libbacktrace
+    src $GH/KDE/extra-cmake-modules v6.20.0 ecm
+    # These versions are older than the cmake here.
+    local old=-DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    cmk "$FS/src/ecm" ds-ecm -DBUILD_TESTING=OFF -DBUILD_DOC=OFF
+    cmk "$FS/src/ds-shaderc" ds-shaderc $old -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -DSHADERC_SKIP_COPYRIGHT_CHECK=ON
+    cmk "$FS/src/ds-spirv-cross" ds-spirv-cross $old -DSPIRV_CROSS_SHARED=ON -DSPIRV_CROSS_STATIC=OFF -DSPIRV_CROSS_CLI=OFF -DSPIRV_CROSS_ENABLE_TESTS=OFF \
+        -DSPIRV_CROSS_ENABLE_GLSL=ON -DSPIRV_CROSS_ENABLE_HLSL=OFF -DSPIRV_CROSS_ENABLE_MSL=OFF -DSPIRV_CROSS_ENABLE_CPP=OFF -DSPIRV_CROSS_ENABLE_REFLECT=OFF -DSPIRV_CROSS_ENABLE_C_API=ON -DSPIRV_CROSS_ENABLE_UTIL=ON
+    cmk "$FS/src/ds-cpuinfo" ds-cpuinfo $old -DCPUINFO_LIBRARY_TYPE=shared -DCPUINFO_RUNTIME_TYPE=shared -DCPUINFO_LOG_LEVEL=error -DCPUINFO_LOG_TO_STDIO=ON -DCPUINFO_BUILD_TOOLS=OFF \
+        -DCPUINFO_BUILD_UNIT_TESTS=OFF -DCPUINFO_BUILD_MOCK_TESTS=OFF -DCPUINFO_BUILD_BENCHMARKS=OFF -DUSE_SYSTEM_LIBS=ON
+    cmk "$FS/src/ds-discord-rpc" ds-discord-rpc $old -DBUILD_SHARED_LIBS=ON
+    cmk "$FS/src/ds-lunasvg" ds-lunasvg $old -DBUILD_SHARED_LIBS=ON -DLUNASVG_BUILD_EXAMPLES=OFF
+    cmk "$FS/src/ds-soundtouch" ds-soundtouch $old
+    : >"$FS/build/ds-libbacktrace.log"
+    logged "$FS/build/ds-libbacktrace.log" bash -c 'cd "$1" && ./configure --prefix="$2" --with-pic && make -j "$3" install' - "$FS/src/ds-libbacktrace" "$DEPS" "$JOBS" || die "libbacktrace failed, see $FS/build/ds-libbacktrace.log"
+    touch "$DEPS/.done"
+}
+cmd_duckstation() {
+    local ver="$DUCKSTATION" s; begin "$@"
+    ver="$DUCKSTATION"; s="$FS/src/duckstation-gpl"
+    say "Downloading DuckStation"
+    src $GH/stenzek/duckstation "$DUCK_REF" duckstation-gpl
+    duck_deps "$s"
+    say "Compiling DuckStation"
+    frontend "$s" duckstation
+    echo 'add_subdirectory(korogame)' >>"$s/CMakeLists.txt"
+    # Recording videos, which Korogame does not offer, uses parts that FFmpeg 8 no longer has.
+    sed -i -e 's/vcodec->pix_fmts/static_cast<const AVPixelFormat*>(nullptr)/' -e 's/acodec->sample_fmts/s16_only/' \
+        -e 's/^    bool supports_format = false;/    static constexpr AVSampleFormat s16_only[] = {AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_NONE};\n&/' "$s/src/util/media_capture.cpp"
+    compile "$s" duckstation-gpl duckstation-korogame -DCMAKE_PREFIX_PATH="$DEPS" -DCMAKE_CXX_FLAGS="-DFMT_CONSTEVAL= -include cstdint" -DBUILD_QT_FRONTEND=OFF -DENABLE_X11=OFF -DENABLE_WAYLAND=ON -DCMAKE_BUILD_RPATH="$DEPS/lib"
+    local out="$FS/duckstation/$ver"
+    rm -rf "$out.new"; mkdir -p "$out.new"
+    cp "$(find "$FS/build/duckstation-gpl" -name duckstation-korogame -type f -perm -u+x | head -1)" "$out.new/"
+    cp -r "$s/data/resources" "$out.new/"
+    finish duckstation "$ver" duckstation-korogame
+}
+
+# cpp-httplib before 0.38 does not know that OpenSSL 4 protects these names.
+eden_patch() { sed -i 's/^    X509_NAME \*name = X509_get_subject_name/    const X509_NAME *name = X509_get_subject_name/' "$1"/.cache/cpm/httplib/*/httplib.h; }
+cmd_eden() {
+    local ver s; ver="$(newest $EDEN_GIT)"; begin "$@"
+    s="$FS/src/eden-$ver"
+    say "Downloading Eden $ver"
+    src $EDEN_GIT "$ver" "eden-$ver"
+    say "Compiling Eden $ver"
+    frontend "$s" eden
+    echo 'add_subdirectory(korogame)' >>"$s/CMakeLists.txt"
+    CONFIGURED=eden_patch compile "$s" "eden-$ver" eden-korogame -DENABLE_QT=OFF -DYUZU_CMD=OFF -DYUZU_ROOM=OFF -DYUZU_ROOM_STANDALONE=OFF -DBUILD_TESTING=OFF -DYUZU_TESTS=OFF \
+        -DENABLE_UPDATE_CHECKER=OFF -DENABLE_WEB_SERVICE=OFF -DYUZU_BUILD_PRESET=native
+    local out="$FS/eden/$ver"
+    rm -rf "$out.new"; mkdir -p "$out.new"
+    cp "$(find "$FS/build/eden-$ver" -name eden-korogame -type f -perm -u+x | head -1)" "$out.new/"
+    finish eden "$ver" eden-korogame
+}
+
+rpcs3_deps() {
+    DEPS="$FS/deps/rpcs3-2"
+    [ -f "$DEPS/.done" ] && return
+    src $GH/KhronosGroup/Vulkan-Headers v1.4.372 vulkan-headers
+    cmk "$FS/src/vulkan-headers" vulkan-headers
+    fetch $GH/nigels-com/glew/releases/download/glew-2.2.0/glew-2.2.0.tgz glew-2.2.0.tgz
+    echo "d4fc82893cfb00109578d0a1a2337fb8ca335b3ceccf97b97e5cc7f08e4353e1  $CACHE/glew-2.2.0.tgz" | sha256sum -c - || die "glew checksum mismatch"
+    rm -rf "$FS/src/glew"; mkdir -p "$FS/src/glew"
+    tar -xzf "$CACHE/glew-2.2.0.tgz" -C "$FS/src/glew" --strip-components=1
+    cmk "$FS/src/glew/build/cmake" glew -DBUILD_UTILS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    rm -rf "$DEPS"/lib/libGLEW.so* "$DEPS/lib/cmake/glew" # only the one that becomes part of the program
+    touch "$DEPS/.done"
+}
+cmd_rpcs3() {
+    local ver s; ver="$(newest $GH/RPCS3/rpcs3)"; begin "$@"
+    s="$FS/src/rpcs3-$ver"
+    say "Downloading RPCS3 $ver"
+    src $GH/RPCS3/rpcs3 "$ver" "rpcs3-$ver" slim_llvm
+    rpcs3_deps
+    say "Compiling RPCS3 $ver, with its own LLVM (long)"
+    frontend "$s" rpcs3
+    echo 'add_subdirectory(../korogame korogame)' >>"$s/rpcs3/CMakeLists.txt" # with the options of its own parts
+    # Its check asks for an older LLVM than the one it brings.
+    sed -i -E 's/find_package\(LLVM [0-9.]+ CONFIG\)/find_package(LLVM CONFIG)/' "$s/3rdparty/llvm/CMakeLists.txt"
+    compile "$s" "rpcs3-$ver" rpcs3-korogame -DCMAKE_PREFIX_PATH="$DEPS" -DBUILD_LLVM=ON -DUSE_NATIVE_INSTRUCTIONS=ON -DUSE_LTO=OFF -DUSE_OPENXR=OFF -DUSE_SYSTEM_CURL=ON -DGLEW_USE_STATIC_LIBS=ON -DUSE_SYSTEM_LIBUSB=ON
+    local out="$FS/rpcs3/$ver"
+    rm -rf "$out.new"; mkdir -p "$out.new"
+    cp "$(find "$FS/build/rpcs3-$ver" -name rpcs3-korogame -type f -perm -u+x | head -1)" "$out.new/"
+    cp -r "$s/bin/Icons" "$s/bin/GuiConfigs" "$out.new/"
+    finish rpcs3 "$ver" rpcs3-korogame
+    mkdir -p "$FS/rpcs3/share"; ln -sfn ../current "$FS/rpcs3/share/rpcs3" # where it looks for its pictures
+}
+
+nasm_tool() { # the assembler for the N64 processor
+    command -v nasm >/dev/null || [ -x "$FS/tools/bin/nasm" ] || {
+        say "Build tool (nasm)"
+        fetch https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz nasm-$NASM.tar.xz
+        echo "1412a1c760bbd05db026b6c0d1657affd6631cd0a63cddb6f73cc6d4aa616148  $CACHE/nasm-$NASM.tar.xz" | sha256sum -c - || die "nasm checksum mismatch"
+        rm -rf "$FS/build/nasm"; mkdir -p "$FS/build/nasm"
+        tar -xJf "$CACHE/nasm-$NASM.tar.xz" -C "$FS/build/nasm" --strip-components=1
+        logged "$FS/build/nasm.log" bash -c 'cd "$1" && ./configure --prefix="$2" && make -j "$3" nasm && install -m755 nasm "$2/bin/nasm"' - "$FS/build/nasm" "$FS/tools" "$JOBS" || die "nasm failed, see $FS/build/nasm.log"
+    }
+}
+cmd_mupen64plus() {
+    local ver p s; ver="$(newest $GH/mupen64plus/mupen64plus-core)"; begin "$@"
+    nasm_tool
+    say "Downloading Mupen64Plus $ver"
+    for p in core rsp-hle audio-sdl; do src $GH/mupen64plus/mupen64plus-$p "$ver" "mupen64plus-$p-$ver"; done
+    src $GH/gonetz/GLideN64 "$GLIDEN64" GLideN64
+    say "Compiling Mupen64Plus $ver"
+    local out="$FS/mupen64plus/$ver" b="$FS/build/mupen64plus-$ver.log"
+    rm -rf "$out.new"; mkdir -p "$out.new"; : >"$b"
+    # Its own copy: not every distribution's minizip has the header it wants.
+    local m='$(SUBDIR)/minizip' zip
+    zip=("MINIZIP_CFLAGS=-DNOCRYPT -DNOUNCRYPT -I$m" MINIZIP_LDLIBS= "MINIZIP_SOURCE=$m/ioapi.c $m/zip.c $m/unzip.c")
+    for p in core rsp-hle audio-sdl; do
+        s="$FS/src/mupen64plus-$p-$ver/projects/unix"
+        [ -z "${CLEAN:-}" ] || make -C "$s" clean >/dev/null
+        logged "$b" make -C "$s" -j "$JOBS" all APIDIR="$FS/src/mupen64plus-core-$ver/src/api" OPTFLAGS="-O3 -march=native" $([ $p = core ] && echo "OSD=0 VULKAN=0") "${zip[@]}" || { tail -40 "$b"; die "$p failed, see $b"; }
+        cp "$s"/*.so* "$out.new/"
+    done
+    cp -r "$FS/src/mupen64plus-core-$ver/data" "$out.new/"
+    say "Compiling its graphics (GLideN64)"
+    local g="$FS/src/GLideN64"
+    sed -i 's/, GBI_Unknown);/, \&GBI_Unknown);/' "$g/src/GBI.cpp" # newer compilers want a pointer
+    compile "$g/src" GLideN64 mupen64plus-video-GLideN64 -DMUPENPLUSAPI=ON -DMUPENPLUSAPI_GLIDENUI=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    cp "$(find "$FS/build/GLideN64" -name 'mupen64plus-video-GLideN64.so' | head -1)" "$out.new/"
+    cp "$g/ini/"*.ini "$out.new/data/"
+    say "Compiling Korogame's part"
+    local cc=(clang++ -std=c++20 -O2 -Wall -I"$ROOT/emulators/common" -I"$FS/src/mupen64plus-core-$ver/src/api")
+    { logged "$b" "${cc[@]}" "$ROOT/emulators/mupen64plus/Main.cpp" -o "$out.new/mupen64plus-korogame" $(pkg-config --cflags --libs wayland-client wayland-egl egl) -ldl &&
+        logged "$b" "${cc[@]}" -shared -fPIC -fvisibility=hidden "$ROOT/emulators/mupen64plus/Input.cpp" -o "$out.new/mupen64plus-input-korogame.so" $(pkg-config --cflags --libs wayland-client sdl3); } ||
+        { tail -40 "$b"; die "compiling failed, see $b"; }
+    finish mupen64plus "$ver" mupen64plus-korogame
 }
 
 # ---------------------------------------------------------------- korogame
@@ -453,7 +662,7 @@ cmd_setup() {
         cmd_folder "${folder:-$HOME_DIR}"
     fi
     local want=(base-devel git clang lld python curl ffmpeg imagemagick udisks2 e2fsprogs libarchive
-        sdl3 libpulse libpcap wayland libxkbcommon fontconfig freetype2 libjpeg-turbo libpng libwebp lz4 zstd
+        sdl3 sdl2-compat libusb openal qt6-base qt6-multimedia qt6-svg libevdev libpulse libpcap wayland libxkbcommon fontconfig freetype2 libjpeg-turbo libpng libwebp lz4 zstd
         libx11 libxext libxi libxrandr libxrender mesa vulkan-icd-loader systemd-libs dbus) missing=()
     [ -n "$PACKAGED" ] || want+=(rust)
     mapfile -t missing < <(pacman -T "${want[@]}" || true)
@@ -475,7 +684,7 @@ cmd_setup() {
     if [ -f "$SESSION" ] && [ ! -f "$UNITS/korogame-login.service" ] && [ -r "$GRUB/grub.cfg" ] && [ -x /usr/bin/plasmalogin ] && ask "Add Korogame to the start menu (GRUB) too?"; then
         (cmd_grub) || say "Not added. Later: $0 grub"
     fi
-    say "Korogame is installed. It builds its PC and PlayStation 2 cores when you first open it"
+    say "Korogame is installed. Choose there which cores it builds: PC and five consoles"
 }
 
 # Saved games of all systems in one zip file.
@@ -750,6 +959,11 @@ Usage: ./korogame-build <command>
   proton [version]   install Proton ($PROTON) and umu-launcher ($UMU)
   pcsx2 [version]    download, patch and compile PCSX2
                      (stable = default, nightly, or a tag such as v2.8.2)
+  duckstation        download and compile DuckStation (PlayStation 1)
+  rpcs3 [version]    download and compile RPCS3 (PlayStation 3)
+  eden [version]     download and compile Eden (Nintendo Switch)
+  mupen64plus [version]
+                     download and compile Mupen64Plus (Nintendo 64)
   xbox [zip]         take sounds and icons out of the Xbox 360's system update:
                      Microsoft's latest, or your own copy
   controller         install the driver for Xbox controllers over Bluetooth
@@ -771,6 +985,7 @@ EOF
 }
 
 case "${1:-}" in
-    setup|folder|xbox|controller|storage|proton|latest|tools|pcsx2|steam|session|grub|saves|app|install|uninstall|run|unmount) c="$1"; shift; "cmd_$c" "$@" ;;
-    *) usage ;;
+    setup|folder|xbox|controller|storage|proton|latest|tools|pcsx2|duckstation|rpcs3|eden|mupen64plus|steam|session|grub|saves|app|install|uninstall|run|unmount) c="$1"; shift; "cmd_$c" "$@" ;;
+    ""|help|-h|--help) usage ;;
+    *) usage >&2; die "there is no command \"$1\" in this version" ;;
 esac

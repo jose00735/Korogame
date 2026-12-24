@@ -1,17 +1,19 @@
 # Arch package for Korogame. Build it with ../../make-arch-package.sh, from the last commit of this folder.
 pkgname=korogame
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc='All your games on one screen: Windows games through Proton, PlayStation 2 games through PCSX2'
+pkgdesc='All your games on one screen: Windows games through Proton, console games through emulators'
 arch=(x86_64)
 url='https://github.com/jose00735/korogame'
 license=(GPL-3.0-or-later OFL-1.1)
 depends=(bash curl git python sudo udisks2 e2fsprogs libarchive ffmpeg imagemagick fontconfig freetype2 libpng
          libpulse libglvnd wayland libxkbcommon systemd-libs dbus zlib expat hicolor-icon-theme)
 makedepends=(cargo clang lld)
-optdepends=('base-devel: compile PCSX2 (korogame-build setup installs these)'
+optdepends=('base-devel: compile the emulators (korogame-build setup installs these)'
             'kwin: pause PC games behind the menu, and the session without the desktop'
             'steam: games that need it'
+            'bluez: connect controllers'
+            'networkmanager: Wi-Fi without the desktop'
             'xpadneo-dkms: Xbox controllers over Bluetooth'
             'plasma-login-manager: start Korogame from GRUB')
 install=korogame.install
@@ -43,6 +45,7 @@ package() {
   ln -s ../lib/korogame/korogame-build "$pkgdir/usr/bin/korogame-build"
   install -m755 packaging/arch/korogame.sh "$pkgdir/usr/bin/korogame"
   install -Dm644 -t "$to/pcsx2/frontend" pcsx2/frontend/*
+  for part in emulators/*/; do install -Dm644 -t "$to/$part" "$part"*; done
   install -Dm644 -t "$pkgdir/usr/share/applications" packaging/arch/korogame.desktop packaging/arch/korogame-screen.desktop
   install -Dm644 packaging/arch/korogame.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/korogame.svg"
   install -Dm644 README.md "$pkgdir/usr/share/doc/korogame/README.md"

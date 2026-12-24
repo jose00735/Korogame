@@ -22,7 +22,7 @@ korogame.skin("my-skin", {
 });
 ```
 
-`sections` is `[{ id, name, items }]`, now `home`, `pc`, `ps2` and `system`. Draw whatever you are given: more platforms will come.
+`sections` is `[{ id, name, items }]`, `home`, one for each platform that is shown (`pc`, `ps1`, `ps2`, `ps3`, `n64`, `switch`) and `system`: two to eight. Draw whatever you are given.
 An item is `{ id, text, sub, icon, game?, tray? }`. `game` has `title, platform, year, cover`. `tray` marks the last game played.
 
 | Tool | Does |

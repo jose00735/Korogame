@@ -1,8 +1,7 @@
 //! Where Korogame keeps its data: everything is inside the storage image.
-use crate::{Game, Platform, pc};
+use crate::{Game, Platform, console, pc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::{collections::BTreeMap, env, fs, io};
 
 /// Folders to look in.
@@ -12,9 +11,19 @@ pub struct Sources {
     pub steam: Vec<PathBuf>,
     /// Single portable or GOG games.
     pub pc: Vec<PathBuf>,
+    pub ps1: Vec<PathBuf>,
     pub ps2: Vec<PathBuf>,
+    pub ps3: Vec<PathBuf>,
+    pub n64: Vec<PathBuf>,
+    pub switch: Vec<PathBuf>,
     /// Ids the player removed.
     pub hidden: Vec<String>,
+}
+
+impl Sources {
+    pub fn of(&mut self, p: Platform) -> &mut Vec<PathBuf> {
+        match p { Platform::Pc => &mut self.pc, Platform::Ps1 => &mut self.ps1, Platform::Ps2 => &mut self.ps2, Platform::Ps3 => &mut self.ps3, Platform::N64 => &mut self.n64, Platform::Switch => &mut self.switch }
+    }
 }
 
 /// What Korogame or the player added to a game. Never lost on a new scan.
@@ -60,6 +69,8 @@ pub struct Ui {
     pub sound: Option<u8>,
     /// Start Steam together with Korogame.
     pub steam: bool,
+    /// Platforms that the player does not want to see. Nothing is deleted.
+    pub hidden: Vec<Platform>,
     /// Do not ask about the Windows partition.
     pub no_windows: bool,
 }
@@ -76,7 +87,10 @@ pub struct Core {
     pub name: &'static str,
     pub engine: &'static str,
     pub version: Option<String>,
+    /// Built.
     pub ready: bool,
+    /// What the player still has to bring.
+    pub missing: Option<String>,
 }
 
 impl Store {
@@ -86,10 +100,12 @@ impl Store {
             fs::read_dir(d.path()).into_iter().flatten().flatten().any(|f| f.file_name().to_string_lossy().contains("_platform_"))
         });
         let proton = self.fs.join("proton/current/proton").is_file() && self.fs.join("umu/current/umu-run").is_file();
-        vec![
-            Core { id: Platform::Pc, name: "PC", engine: "Proton", version: version("proton"), ready: proton && runtime },
-            Core { id: Platform::Ps2, name: "PlayStation 2", engine: "PCSX2", version: version("pcsx2"), ready: self.pcsx2().is_file() },
-        ]
+        let pc = Core { id: Platform::Pc, name: Platform::Pc.name(), engine: "Proton", version: version("proton"), ready: proton && runtime, missing: None };
+        let consoles = Platform::ALL.into_iter().filter_map(console::of).map(|c| {
+            let ready = c.program(self).is_file();
+            Core { id: c.id, name: c.id.name(), engine: c.engine, version: version(c.part), ready, missing: console::ready(self, c.id).err().filter(|_| ready).map(|e| e.to_string()) }
+        });
+        std::iter::once(pc).chain(consoles).collect()
     }
 
     pub fn open() -> io::Result<Store> {
@@ -101,7 +117,7 @@ impl Store {
             return Err(io::Error::other(format!("Korogame's storage is not mounted at {}. Run: korogame-build storage", fs.display())));
         }
         let data = env::var_os("KOROGAME_DATA").map(PathBuf::from).unwrap_or_else(|| fs.join("data"));
-        for d in ["meta", "covers", "prefixes", "pcsx2", "logs"] {
+        for d in ["meta", "covers", "prefixes", "logs"].into_iter().chain(console::ALL.iter().map(|c| c.part)) {
             fs::create_dir_all(data.join(d))?;
         }
         Ok(Store { fs, data })
@@ -132,10 +148,6 @@ impl Store {
     fn meta_path(&self, id: &str) -> PathBuf {
         self.data.join("meta").join(format!("{}.json", safe(id)))
     }
-    pub fn pcsx2(&self) -> PathBuf {
-        self.fs.join("pcsx2/current/pcsx2-korogame")
-    }
-
     /// Copies BIOS files, memory cards and per-game settings from an older PCSX2.
     /// The originals stay as they are, and nothing here is replaced.
     pub fn import_pcsx2(&self, old: &Path) -> io::Result<usize> {
@@ -153,27 +165,17 @@ impl Store {
         }
         Ok(n)
     }
-    /// The exact spot where a PS2 game was left for another one. Apart from the player's own save states.
-    pub fn spot(&self, g: &Game) -> Option<PathBuf> {
-        let (serial, crc) = (g.id.strip_prefix("ps2-")?, u32::from_str_radix(g.crc.as_deref()?.trim_start_matches("0x"), 16).ok()?);
-        Some(self.data.join("pcsx2/PCSX2/sstates").join(format!("{serial} ({crc:08X}).resume.p2s")))
-    }
-    pub fn ps2_ready(&self) -> io::Result<()> {
-        let bios = self.data.join("pcsx2/PCSX2/bios");
-        let any = fs::read_dir(bios).into_iter().flatten().flatten().any(|f| f.metadata().is_ok_and(|m| m.len() >= 4 << 20));
-        if any { Ok(()) } else { Err(io::Error::other("no PS2 BIOS yet: import one from your console first")) }
-    }
-
     pub fn scan(&self) -> io::Result<Vec<Game>> {
         let s = self.sources();
         let mut games: Vec<Game> = s.steam.iter().flat_map(|d| pc::scan_steam(d)).collect();
         games.extend(s.pc.iter().filter_map(|d| pc::import(d)));
-        if !s.ps2.is_empty() {
-            if self.pcsx2().is_file() {
-                games.extend(self.scan_ps2(&s.ps2)?);
-            } else {
-                games.extend(self.games().into_iter().filter(|g| g.platform == Platform::Ps2));
-            }
+        let mut s = s;
+        for c in &console::ALL {
+            // One emulator with a problem must not hide the games of the others.
+            games.extend(console::scan(self, c, s.of(c.id)).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                self.games().into_iter().filter(|g| g.platform == c.id).collect()
+            }));
         }
         let mut seen = std::collections::HashSet::new();
         games.retain(|g| !s.hidden.contains(&g.id) && seen.insert(g.id.clone()));
@@ -181,7 +183,7 @@ impl Store {
         Ok(games)
     }
 
-    /// Remembers a folder: pc, exe, ps2 or steam. The id for a single game.
+    /// Remembers a folder: pc, exe, steam or a console. The id for a single game.
     pub fn add(&self, kind: &str, path: &Path) -> io::Result<Option<String>> {
         let path = fs::canonicalize(path)?;
         let mut s = self.sources();
@@ -202,8 +204,10 @@ impl Store {
             }
             "steam" if !path.join("steamapps").is_dir() => return Err(io::Error::other("this folder has no steamapps in it")),
             "steam" => &mut s.steam,
-            "ps2" => &mut s.ps2,
-            _ => return Err(io::Error::other("unknown kind")),
+            k => match Platform::from_key(k) {
+                Some(p) => s.of(p),
+                None => return Err(io::Error::other("unknown kind")),
+            },
         };
         if !list.contains(&path) {
             list.insert(0, path);
@@ -221,46 +225,6 @@ impl Store {
         self.save_sources(&s)?;
         let games: Vec<Game> = self.games().into_iter().filter(|x| x.id != g.id).collect();
         write(&self.data.join("games.json"), &games)
-    }
-
-    fn scan_ps2(&self, dirs: &[PathBuf]) -> io::Result<Vec<Game>> {
-        #[derive(Deserialize)]
-        struct Disc {
-            path: PathBuf,
-            serial: String,
-            title: String,
-            title_en: String,
-            crc: String,
-            platform: String,
-        }
-        // Its own settings folder: listing must not touch the ones used for playing.
-        let mut cmd = Command::new(self.pcsx2());
-        cmd.arg("--data").arg(self.data.join("pcsx2-list")).arg("--list");
-        dirs.iter().for_each(|d| {
-            cmd.arg("--dir").arg(d);
-        });
-        let out = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output()?;
-        if !out.status.success() {
-            return Err(io::Error::other(format!("PCSX2 could not list the discs: {}", String::from_utf8_lossy(&out.stdout).trim())));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Disc>(l).ok())
-            .filter(|d| d.platform == "ps2")
-            .map(|d| {
-                let key = if d.serial.is_empty() { &d.crc } else { &d.serial };
-                Game {
-                    id: format!("ps2-{key}"),
-                    title: if d.title_en.is_empty() { d.title } else { d.title_en },
-                    platform: Platform::Ps2,
-                    year: None,
-                    path: d.path,
-                    exe: None,
-                    needs: vec![],
-                    crc: Some(d.crc),
-                }
-            })
-            .collect())
     }
 }
 

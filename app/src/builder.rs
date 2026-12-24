@@ -1,6 +1,6 @@
 //! Runs korogame-build for a core and passes everything it prints to the interface.
 use crate::Event;
-use korogame_core::store::Store;
+use korogame_core::{Platform, console, store::Store};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -33,7 +33,10 @@ impl Builder {
     pub fn start(&self, store: &Store, query: &HashMap<String, String>, proxy: EventLoopProxy<Event>) -> io::Result<()> {
         let part = match query.get("core").map(String::as_str) {
             Some("pc") => "proton",
-            Some("ps2") => "pcsx2",
+            Some(k) => match Platform::from_key(k).and_then(console::of) {
+                Some(c) => c.part,
+                None => return Err(io::Error::other("unknown core")),
+            },
             _ => return Err(io::Error::other("unknown core")),
         };
         let mut c = command(store);

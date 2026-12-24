@@ -1,4 +1,5 @@
 //! Korogame's library: what games exist, where they are and how they can run.
+pub mod console;
 pub mod online;
 pub mod pads;
 pub mod pc;
@@ -23,7 +24,24 @@ pub fn builder() -> PathBuf {
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
     Pc,
+    Ps1,
     Ps2,
+    Ps3,
+    N64,
+    Switch,
+}
+impl Platform {
+    pub const ALL: [Platform; 6] = [Platform::Pc, Platform::Ps1, Platform::Ps2, Platform::Ps3, Platform::N64, Platform::Switch];
+    /// As in files, addresses and the ids of games.
+    pub fn key(self) -> &'static str {
+        match self { Platform::Pc => "pc", Platform::Ps1 => "ps1", Platform::Ps2 => "ps2", Platform::Ps3 => "ps3", Platform::N64 => "n64", Platform::Switch => "switch" }
+    }
+    pub fn name(self) -> &'static str {
+        match self { Platform::Pc => "PC", Platform::Ps1 => "PlayStation", Platform::Ps2 => "PlayStation 2", Platform::Ps3 => "PlayStation 3", Platform::N64 => "Nintendo 64", Platform::Switch => "Nintendo Switch" }
+    }
+    pub fn from_key(k: &str) -> Option<Platform> {
+        Self::ALL.into_iter().find(|p| p.key() == k)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1,7 +1,7 @@
 //! Saved games: where each game keeps them, those that already exist in Windows, and all of them in one zip file.
 //! The places come from the open Ludusavi list. The Windows partition is only ever read.
 use crate::store::{Store, safe};
-use crate::{Game, Platform, run};
+use crate::{Game, Platform, console, run};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -554,13 +554,11 @@ fn all_of(store: &Store, game: &Game, places: &HashMap<String, Vec<Place>>) -> F
     if game.platform == Platform::Pc {
         return collect(&here(store, game), places.get(&game.id).map_or(&[], |p| p));
     }
-    let serial = game.id.trim_start_matches("ps2-");
-    let dir = pcsx2(store).join("sstates");
-    files(&dir, &format!("{serial} (*.p2s")).into_iter().map(|f| {
+    console::saved(store, game).into_iter().flat_map(|(root, dir, pattern)| files(&dir, &pattern).into_iter().map(move |f| {
         let from = dir.join(&f);
         let t = fs::metadata(&from).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
-        (("Save states".into(), f), (from, t))
-    }).collect()
+        ((root.to_string(), f), (from, t))
+    })).collect()
 }
 fn cards(store: &Store) -> Found {
     let dir = pcsx2(store).join("memcards");
@@ -612,7 +610,7 @@ fn pack(store: &Store, games: &[&Game], with_cards: bool, to: &Path) -> io::Resu
         if found.is_empty() {
             return Ok(());
         }
-        let base = format!("{}/{}", if platform == Platform::Pc { "PC" } else { "PlayStation 2" }, folder(title));
+        let base = format!("{}/{}", platform.name(), folder(title));
         let base = if names.insert(base.to_lowercase()) { base } else { format!("{base} ({})", folder(id)) };
         let mut files = vec![];
         for ((root, path), (from, time)) in found {
@@ -673,7 +671,7 @@ fn unpack(store: &Store, zip: &Path) -> io::Result<(Clean, Contents)> {
     }
     for f in c.games.iter().flat_map(|g| &g.files) {
         let p = Path::new(&f.path);
-        let known = ROOTS.contains(&f.root.as_str()) || ["Save states", "Memory cards"].contains(&f.root.as_str());
+        let known = ROOTS.contains(&f.root.as_str()) || ["Save states", "Memory cards", "Saves"].contains(&f.root.as_str());
         if !known || inside(f).is_none() || !p.components().all(|c| matches!(c, Component::Normal(_))) || !dir.0.join(p).is_file() {
             return err(format!("the list in this zip file is wrong at {}", f.path));
         }
@@ -740,7 +738,7 @@ pub fn restore(store: &Store, zip: &Path, only: Option<&str>) -> io::Result<Stri
                 prepare(store, g)?;
                 here(store, g)
             }
-            Some(_) => vec![("Save states", pcsx2(store).join("sstates"))],
+            Some(g) => console::saved(store, g).into_iter().map(|(root, dir, _)| (root, dir)).collect(),
             None => {
                 missing.push(p.title.as_str());
                 continue;

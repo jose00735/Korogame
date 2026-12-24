@@ -6,6 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::{io, thread};
 use wayland_protocols::wp::linux_dmabuf::zv1::server::{
+    zwp_linux_dmabuf_feedback_v1::{self as feedback, TrancheFlags, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_buffer_params_v1::{self as params, ZwpLinuxBufferParamsV1},
     zwp_linux_dmabuf_v1::{self as dmabuf, ZwpLinuxDmabufV1},
 };
@@ -33,8 +34,32 @@ pub struct Picture {
     pub modifier: u64,
     pub planes: Vec<Plane>,
 }
-/// Formats the graphics driver can show: (fourcc, modifier).
-pub type Formats = Vec<(u32, u64)>;
+/// What the graphics driver can show.
+#[derive(Clone, Default)]
+pub struct Formats {
+    /// (fourcc, modifier)
+    pub list: Vec<(u32, u64)>,
+    /// The graphics card's number, which OpenGL programs want to know.
+    pub device: Option<u64>,
+}
+impl Formats {
+    /// The list as those programs read it: 16 bytes each, in a file without a name.
+    fn table(&self) -> io::Result<std::fs::File> {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        // SAFETY: a terminated name; the new file belongs to nobody else.
+        let mut f = unsafe {
+            let fd = libc::memfd_create(c"korogame-formats".as_ptr(), libc::MFD_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            std::fs::File::from_raw_fd(fd)
+        };
+        let bytes: Vec<u8> = self.list.iter().flat_map(|(f, m)| [f.to_ne_bytes(), [0; 4]].concat().into_iter().chain(m.to_ne_bytes())).collect();
+        f.write_all(&bytes)?;
+        Ok(f)
+    }
+}
 
 #[derive(Default)]
 pub struct Shared {
@@ -55,7 +80,7 @@ impl Server {
         let mut display = Display::<Serve>::new().map_err(io::Error::other)?;
         let mut handle = display.handle();
         handle.create_global::<Serve, WlCompositor, _>(4, ());
-        handle.create_global::<Serve, ZwpLinuxDmabufV1, _>(3, ());
+        handle.create_global::<Serve, ZwpLinuxDmabufV1, _>(if formats.device.is_some() { 4 } else { 3 }, ());
         let gone = Arc::new(Gone::default());
         handle.insert_client(client, gone.clone())?;
         let mut state = Serve { shared: shared.clone(), formats, proxy, attached: None, callbacks: vec![] };
@@ -106,7 +131,8 @@ impl GlobalDispatch<WlCompositor, ()> for Serve {
 impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for Serve {
     fn bind(s: &mut Self, _: &DisplayHandle, _: &Client, r: New<ZwpLinuxDmabufV1>, _: &(), init: &mut DataInit<'_, Self>) {
         let d = init.init(r, ());
-        for &(format, modifier) in &s.formats {
+        // Since version 4 they ask for the list themselves.
+        for &(format, modifier) in s.formats.list.iter().filter(|_| d.version() < 4) {
             d.format(format);
             if d.version() >= 3 {
                 d.modifier(format, (modifier >> 32) as u32, modifier as u32);
@@ -154,11 +180,27 @@ impl Dispatch<WlSurface, ()> for Serve {
     }
 }
 impl Dispatch<ZwpLinuxDmabufV1, ()> for Serve {
-    fn request(_: &mut Self, _: &Client, _: &ZwpLinuxDmabufV1, r: dmabuf::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
-        if let dmabuf::Request::CreateParams { params_id } = r {
-            init.init(params_id, Mutex::default());
+    fn request(s: &mut Self, _: &Client, _: &ZwpLinuxDmabufV1, r: dmabuf::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+        match r {
+            dmabuf::Request::CreateParams { params_id } => drop(init.init(params_id, Mutex::default())),
+            dmabuf::Request::GetDefaultFeedback { id } | dmabuf::Request::GetSurfaceFeedback { id, .. } => {
+                let f = init.init(id, ());
+                let (Some(device), Ok(table)) = (s.formats.device, s.formats.table()) else { return };
+                let device = device.to_ne_bytes().to_vec();
+                f.format_table(table.as_fd(), s.formats.list.len() as u32 * 16);
+                f.main_device(device.clone());
+                f.tranche_target_device(device);
+                f.tranche_flags(TrancheFlags::empty());
+                f.tranche_formats((0..s.formats.list.len() as u16).flat_map(u16::to_ne_bytes).collect());
+                f.tranche_done();
+                f.done();
+            }
+            _ => {}
         }
     }
+}
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for Serve {
+    fn request(_: &mut Self, _: &Client, _: &ZwpLinuxDmabufFeedbackV1, _: feedback::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
 }
 type Pending = Mutex<(Vec<Plane>, u64)>;
 impl Dispatch<ZwpLinuxBufferParamsV1, Pending> for Serve {

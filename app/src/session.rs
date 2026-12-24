@@ -1,7 +1,7 @@
-//! One running PS2 game: the patched PCSX2 and its connection to Korogame.
+//! One running console game: its emulator and the connection to Korogame.
 use crate::Event;
 use crate::display::{Formats, Server};
-use korogame_core::{Game, store::Store};
+use korogame_core::{Game, Platform, console, pads, store::Store};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::{net::UnixStream, process::CommandExt};
@@ -13,29 +13,26 @@ pub struct Session {
     pub server: Server,
     pub id: String,
     pub title: String,
+    pub platform: Platform,
+    pub engine: &'static str,
     child: Child,
     input: ChildStdin,
 }
 
 impl Session {
     pub fn start(store: &Store, game: &Game, spot: bool, size: (u32, u32), formats: Formats, proxy: EventLoopProxy<Event>) -> io::Result<Session> {
-        store.ps2_ready()?;
+        console::ready(store, game.platform)?;
+        let console = console::of(game.platform).ok_or_else(|| io::Error::other("not a console game"))?;
         let (ours, theirs) = UnixStream::pair()?;
         let server = Server::start(ours, formats, proxy.clone())?;
         let fd = theirs.as_raw_fd();
-        let log = std::fs::File::create(store.data.join("logs").join("pcsx2.log"))?;
-        let mut c = Command::new(store.pcsx2());
-        c.arg("--data").arg(store.data.join("pcsx2"))
-            .arg("--size").arg(format!("{}x{}", size.0, size.1))
+        let log = std::fs::File::create(store.data.join("logs").join(format!("{}.log", console.part)))?;
+        let mut c: Command = console.command(store);
+        c.arg("--size").arg(format!("{}x{}", size.0, size.1))
             .env("WAYLAND_SOCKET", fd.to_string())
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
-        if !store.data.join("pcsx2/PCSX2/inis/PCSX2.ini").exists() {
-            // Only the first time: afterwards the settings belong to the player.
-            for s in ["EmuCore/GS/upscale_multiplier=4", "EmuCore/GS/AspectRatio=16:9", "EmuCore/EnableWideScreenPatches=true"] {
-                c.arg("--set").arg(s);
-            }
-        }
-        if let Some(spot) = store.spot(game).filter(|s| spot && s.is_file()) {
+        pads::only_ours(&mut c);
+        if let Some(spot) = console::spot(store, game).filter(|s| spot && s.is_file()) {
             c.arg("--state").arg(spot);
         }
         c.arg(&game.path);
@@ -46,18 +43,24 @@ impl Session {
         let mut child = c.spawn()?;
         drop(theirs);
         let (input, output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let engine = console.engine;
         std::thread::spawn(move || {
+            let mut said = false;
             for line in BufReader::new(output).lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str(&line) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    said |= v["event"] == "exit" || v["event"] == "error";
                     let _ = proxy.send_event(Event::Emulator(v));
                 }
             }
+            if !said {
+                let _ = proxy.send_event(Event::Emulator(serde_json::json!({ "event": "error", "text": format!("{engine} stopped unexpectedly. Its last messages are in Korogame's folder logs") })));
+            }
             let _ = proxy.send_event(Event::Ended);
         });
-        Ok(Session { server, id: game.id.clone(), title: game.title.clone(), child, input })
+        Ok(Session { server, id: game.id.clone(), title: game.title.clone(), platform: game.platform, engine: console.engine, child, input })
     }
 
-    /// A command for the emulator, see HandleCommand in pcsx2/frontend/Main.cpp.
+    /// A command for the emulator, see emulators/common/korogame.h.
     pub fn send(&mut self, command: &str) {
         let _ = writeln!(self.input, "{command}");
     }
