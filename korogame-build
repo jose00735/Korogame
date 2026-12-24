@@ -537,6 +537,21 @@ cmd_music() { # the player: Kororythm's engine with music/main.go around it, and
     say "The music player is ready"
 }
 
+# ---------------------------------------------------------------- lights
+cmd_lights() {
+    need sudo
+    local r=70-korogame-lights.rules
+    [ ! -f /usr/lib/udev/rules.d/$r ] || { say "The package of Korogame has this already"; return; }
+    if [ "${1:-}" = remove ]; then
+        ask "Remove /etc/udev/rules.d/$r?" || die "nothing was changed"
+        sudo rm -f "/etc/udev/rules.d/$r"
+    else
+        ask "Install /etc/udev/rules.d/$r, so that Korogame may light the keys of a ROCCAT Vulcan II Mini?" || die "nothing was changed"
+        sudo install -Dm644 "$ROOT/system/$r" "/etc/udev/rules.d/$r"
+    fi
+    sudo udevadm control --reload
+    say "Done. Plug the keyboard in again"
+}
 # ---------------------------------------------------------------- bluetooth
 cmd_bluetooth() {
     need sudo; need pacman
@@ -1093,7 +1108,7 @@ EOF
 }
 
 case "${1:-}" in
-    setup|folder|xbox|controller|bluetooth|music|storage|proton|latest|tools|pcsx2|duckstation|rpcs3|eden|mupen64plus|steam|session|grub|saves|app|install|uninstall|run|unmount) c="$1"; shift; "cmd_$c" "$@" ;;
+    setup|folder|xbox|controller|bluetooth|lights|music|storage|proton|latest|tools|pcsx2|duckstation|rpcs3|eden|mupen64plus|steam|session|grub|saves|app|install|uninstall|run|unmount) c="$1"; shift; "cmd_$c" "$@" ;;
     ""|help|-h|--help) usage ;;
     *) usage >&2; die "there is no command \"$1\" in this version" ;;
 esac

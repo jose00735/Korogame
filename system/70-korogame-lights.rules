@@ -1,0 +1,7 @@
+# Lets the player who sits at this computer light the keys of the ROCCAT Vulcan II Mini.
+# Only the two parts of the keyboard for lights (1 and 3): the ones that carry typing stay closed.
+ACTION=="remove", GOTO="korogame_lights_end"
+SUBSYSTEM!="hidraw", GOTO="korogame_lights_end"
+ATTRS{bInterfaceNumber}=="01|03", ENV{KOROGAME_LIGHTS}="1"
+ENV{KOROGAME_LIGHTS}=="1", ATTRS{idVendor}=="1e7d", ATTRS{idProduct}=="2f09", TAG+="uaccess"
+LABEL="korogame_lights_end"

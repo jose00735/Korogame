@@ -1,6 +1,6 @@
 # Arch package for Korogame. Build it with ../../make-arch-package.sh, from the last commit of this folder.
 pkgname=korogame
-pkgver=0.6.0
+pkgver=0.7.0
 pkgrel=1
 pkgdesc='All your games on one screen: Windows games through Proton, console games through emulators'
 arch=(x86_64)
@@ -60,6 +60,7 @@ package() {
   install -m644 system/korogame-rumble@.service "$pkgdir/usr/lib/systemd/system/korogame-rumble@.service"
   install -Dm644 system/50-korogame.rules "$pkgdir/usr/share/polkit-1/rules.d/50-korogame.rules"
   install -Dm644 system/korogame-bluetooth.conf "$pkgdir/usr/lib/modprobe.d/korogame-bluetooth.conf"
+  install -Dm644 system/70-korogame-lights.rules "$pkgdir/usr/lib/udev/rules.d/70-korogame-lights.rules"
   install -Dm644 -t "$pkgdir/usr/share/applications" packaging/arch/korogame.desktop packaging/arch/korogame-screen.desktop
   install -Dm644 packaging/arch/korogame.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/korogame.svg"
   install -Dm644 README.md "$pkgdir/usr/share/doc/korogame/README.md"

@@ -2,7 +2,7 @@
 //! without the Xbox button: only Korogame ever sees that. A player keeps their virtual controller when
 //! the real one sleeps or is changed for another, so games never lose it.
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -150,9 +150,42 @@ struct Virtual {
     buttons: [bool; BUTTONS.len()],
     axes: [i32; AXES.len()],
 }
+/// Buttons and axes, as on an Xbox controller.
+type State = ([bool; BUTTONS.len()], [i32; AXES.len()]);
+/// Where the keyboard can sit: with player 1's controller, alone as a player, or nowhere.
+pub const KEYBOARD_PLAYERS: [(&str, &str); 6] = [("with", "Together with player 1"), ("1", "Player 1"), ("2", "Player 2"), ("3", "Player 3"), ("4", "Player 4"), ("off", "Off")];
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum Desk { #[default] With, Alone(usize), Off }
+impl Desk {
+    fn seat(self) -> Option<usize> {
+        match self { Desk::With => Some(0), Desk::Alone(n) => Some(n), Desk::Off => None }
+    }
+}
+/// What a name of `keyboard.rs` does: a button, or an axis and how far.
+pub fn press(name: &str) -> Option<(Option<usize>, (usize, i32))> {
+    if let Some(b) = BUTTONS.iter().position(|b| b.1 == name) {
+        return Some((Some(b), (0, 0)));
+    }
+    let axis = match name {
+        "lt" => (2, 255), "rt" => (5, 255), "left" => (6, -1), "right" => (6, 1), "up" => (7, -1), "down" => (7, 1),
+        "lsl" => (0, -32767), "lsr" => (0, 32767), "lsu" => (1, -32767), "lsd" => (1, 32767),
+        "rsl" => (3, -32767), "rsr" => (3, 32767), "rsu" => (4, -32767), "rsd" => (4, 32767),
+        _ => return None,
+    };
+    Some((None, axis))
+}
+fn state(names: &BTreeSet<String>) -> State {
+    let mut s = State::default();
+    for (button, (axis, far)) in names.iter().filter_map(|n| press(n)) {
+        match button { Some(b) => s.0[b] = true, None => s.1[axis] += far } // both directions at once: none
+    }
+    s
+}
 #[derive(Default)]
 struct Player {
     real: Option<Real>,
+    /// What the keyboard presses for this player.
+    keys: State,
     /// Who sat here last.
     identity: String,
     virt: Option<Virtual>,
@@ -164,6 +197,9 @@ struct Inner {
     note: Mutex<String>,
     /// Identities of controllers that shall not rumble.
     quiet: Mutex<Vec<String>>,
+    desk: Mutex<Desk>,
+    /// The player numbers of controllers that were here before.
+    seats: Mutex<BTreeMap<String, u8>>,
     only: Option<String>,
 }
 #[derive(Clone)]
@@ -325,16 +361,19 @@ impl Virtual {
 impl Player {
     fn show(&mut self, pass: bool) {
         if let Some(v) = &mut self.virt {
-            match &mut self.real {
-                Some(r) if pass => {
-                    let now: [bool; BUTTONS.len()] = std::array::from_fn(|i| {
-                        r.held[i] &= r.buttons[i];
-                        r.buttons[i] && !r.held[i]
-                    });
-                    v.show(&now, &r.axes);
+            let (mut buttons, mut axes) = if pass { self.keys } else { State::default() };
+            if let (true, Some(r)) = (pass, &mut self.real) {
+                for i in 0..BUTTONS.len() {
+                    r.held[i] &= r.buttons[i];
+                    buttons[i] |= r.buttons[i] && !r.held[i];
                 }
-                _ => v.show(&Default::default(), &Default::default()),
+                for i in 0..AXES.len() {
+                    if axes[i] == 0 {
+                        axes[i] = r.axes[i]; // a pressed key counts more than a stick that never rests at exactly 0
+                    }
+                }
             }
+            v.show(&buttons, &axes);
         }
     }
 }
@@ -343,6 +382,23 @@ impl Player {
 fn up_to(players: &mut [Player; PLAYERS], last: usize) {
     for (i, p) in players.iter_mut().enumerate().take(last + 1).filter(|(_, p)| p.virt.is_none()) {
         p.virt = Virtual::new(i);
+    }
+}
+
+/// Player numbers are only chosen with the mouse, so that nobody takes another's place by accident.
+fn by_mouse(mut row: Value) -> Value {
+    row["mouse"] = json!(true);
+    row
+}
+
+/// Two players change their real controllers.
+fn move_real(p: &mut [Player; PLAYERS], from: usize, to: usize, virtual_ones: bool) {
+    let (left, right) = p.split_at_mut(from.max(to));
+    let (a, b) = (&mut left[from.min(to)], &mut right[0]);
+    std::mem::swap(&mut a.real, &mut b.real);
+    std::mem::swap(&mut a.identity, &mut b.identity);
+    if virtual_ones {
+        up_to(p, from.max(to));
     }
 }
 
@@ -355,6 +411,68 @@ fn battery(r: &Real) -> Option<Value> {
 }
 
 impl Pads {
+    /// Nobody plays, nothing is opened.
+    #[cfg(test)]
+    pub fn silent() -> Pads {
+        Pads(Arc::new(Inner { players: Default::default(), pass: AtomicBool::new(false), note: Default::default(), quiet: Default::default(), desk: Default::default(), seats: Default::default(), only: None }))
+    }
+    pub fn virtual_ones(&self) -> bool {
+        self.0.players.lock().unwrap().iter().any(|p| p.virt.is_some())
+    }
+    /// Before a console game starts: some games ask for the controllers only then.
+    pub fn ready(&self) {
+        if let Some(n) = self.0.desk.lock().unwrap().seat() {
+            up_to(&mut self.0.players.lock().unwrap(), n);
+        }
+    }
+    /// These buttons are pressed on the keyboard now.
+    pub fn keys(&self, names: &BTreeSet<String>) {
+        let (seat, pass) = (self.0.desk.lock().unwrap().seat(), self.0.pass.load(Ordering::Relaxed));
+        for (i, p) in self.0.players.lock().unwrap().iter_mut().enumerate() {
+            let now = if Some(i) == seat { state(names) } else { State::default() };
+            if p.keys != now {
+                p.keys = now;
+                p.show(pass);
+            }
+        }
+    }
+    pub fn keyboard_player(&self) -> String {
+        match *self.0.desk.lock().unwrap() { Desk::With => "with".into(), Desk::Off => "off".into(), Desk::Alone(n) => (n + 1).to_string() }
+    }
+    /// One of `KEYBOARD_PLAYERS`. A controller that has this number takes the keyboard's old one, or the next free one.
+    pub fn seat_keyboard(&self, value: &str) -> std::io::Result<()> {
+        let new = match value {
+            "with" => Desk::With,
+            "off" => Desk::Off,
+            n => Desk::Alone(n.parse::<usize>().ok().filter(|n| (1..=PLAYERS).contains(n)).ok_or_else(|| std::io::Error::other("unknown player"))? - 1),
+        };
+        let mut desk = self.0.desk.lock().unwrap();
+        let mut p = self.0.players.lock().unwrap();
+        if let Desk::Alone(n) = new && p[n].real.is_some() {
+            let old = match *desk { Desk::Alone(o) if o != n => Some(o), _ => None };
+            if let Some(to) = old.or_else(|| (0..PLAYERS).find(|i| *i != n && p[*i].real.is_none())) {
+                move_real(&mut p, n, to, self.0.note.lock().unwrap().is_empty());
+            }
+        }
+        *desk = new;
+        p.iter_mut().for_each(|p| {
+            p.keys = State::default();
+            p.show(self.0.pass.load(Ordering::Relaxed));
+        });
+        Ok(())
+    }
+    pub fn remember(&self, seats: BTreeMap<String, u8>) {
+        *self.0.seats.lock().unwrap() = seats;
+    }
+    /// The numbers of all controllers that were ever here.
+    pub fn seats(&self) -> BTreeMap<String, u8> {
+        let players = self.0.players.lock().unwrap();
+        let mut s = self.0.seats.lock().unwrap();
+        for (i, p) in players.iter().enumerate().filter(|p| p.1.real.is_some()) {
+            s.insert(p.identity.clone(), i as u8 + 1);
+        }
+        s.clone()
+    }
     /// Programs get the controllers' buttons only while one of them has the screen.
     pub fn pass(&self, on: bool) {
         if self.0.pass.swap(on, Ordering::Relaxed) != on {
@@ -390,7 +508,8 @@ impl Pads {
             }
             Some(json!({ "player": i + 1, "name": r.name, "address": r.identity, "bluetooth": r.ids[0] == 5, "rumble": r.rumbles, "quiet": r.quiet, "battery": battery(r), "pressed": pressed, "axes": r.axes }))
         }).collect();
-        json!({ "pads": list, "note": *self.0.note.lock().unwrap() })
+        drop(players);
+        json!({ "pads": list, "keyboard": self.keyboard_player(), "note": *self.0.note.lock().unwrap() })
     }
     /// The menu with the players, see `korogame_core::sheet`.
     pub fn sheet(&self) -> Value {
@@ -403,11 +522,13 @@ impl Pads {
         for p in &list {
             let (n, name) = (p["player"].to_string(), p["name"].as_str().unwrap_or(""));
             let battery = match &p["battery"] { Value::Number(b) => format!(", battery {b}%"), Value::String(b) => format!(", battery: {}", b.to_lowercase()), _ => String::new() };
-            rows.push(choice(&format!("player:{n}"), name, &n, &numbers, &format!("Connected by {}{battery}. Whoever has the new number takes this one", if p["bluetooth"] == true { "Bluetooth" } else { "cable" })));
+            rows.push(by_mouse(choice(&format!("player:{n}"), name, &n, &numbers, &format!("Connected by {}{battery}. Click a number with the mouse: whoever has it takes this one", if p["bluetooth"] == true { "Bluetooth" } else { "cable" }))));
             if p["rumble"] == true && p["quiet"] != true {
                 rows.push(action(&format!("rumble:{n}"), &format!("Which one is player {n}?"), "It rumbles as often as its number"));
             }
         }
+        rows.push(by_mouse(choice("keyboard:0", "Keyboard", &self.keyboard_player(), &KEYBOARD_PLAYERS, "Who plays console games with it. PC games have their own keys. Click a number with the mouse")));
+        rows.push(json!({ "kind": "keys", "label": "Set up the keyboard", "help": "Which key is which button, for each console, and the lights of the keys" }));
         rows.push(json!({ "kind": "tester", "label": "Test the controllers", "help": "Shows every button, stick and trigger while you press it" }));
         rows.push(open("vibration", "Vibration", "When a controller connects, and in games for each one"));
         rows.push(open("bluetooth", "Connect a controller with Bluetooth", ""));
@@ -419,6 +540,10 @@ impl Pads {
     pub fn set(&self, key: &str, value: &str) -> std::io::Result<String> {
         let bad = || std::io::Error::other("this controller is not there any more");
         let (what, n) = key.split_once(':').ok_or_else(bad)?;
+        if what == "keyboard" {
+            self.seat_keyboard(value)?;
+            return Ok(match value { "with" => "The keyboard plays together with player 1".into(), "off" => "The keyboard does not play".into(), n => format!("The keyboard is player {n} now") });
+        }
         let n: usize = n.parse().map_err(|_| bad())?;
         match what {
             "player" => self.swap(n, value.parse().map_err(|_| bad())?).then(|| format!("It is player {value} now")).ok_or_else(bad),
@@ -434,15 +559,13 @@ impl Pads {
         if !(1..=PLAYERS).contains(&from) || !(1..=PLAYERS).contains(&to) || from == to {
             return false;
         }
+        let mut desk = self.0.desk.lock().unwrap();
         let mut p = self.0.players.lock().unwrap();
-        let (a, b) = (from.min(to) - 1, from.max(to) - 1);
-        let (left, right) = p.split_at_mut(b);
-        let (a, b) = (&mut left[a], &mut right[0]);
-        std::mem::swap(&mut a.real, &mut b.real);
-        std::mem::swap(&mut a.identity, &mut b.identity);
-        if self.0.note.lock().unwrap().is_empty() {
-            up_to(&mut p, from.max(to) - 1);
+        move_real(&mut p, from - 1, to - 1, self.0.note.lock().unwrap().is_empty());
+        if *desk == Desk::Alone(to - 1) {
+            *desk = Desk::Alone(from - 1);
         }
+        p.iter_mut().for_each(|p| p.keys = State::default());
         p.iter_mut().for_each(|p| p.show(self.0.pass.load(Ordering::Relaxed)));
         true
     }
@@ -469,6 +592,7 @@ impl Pads {
                 found.push(f.path());
             }
         }
+        let desk = self.0.desk.lock().unwrap();
         let mut players = self.0.players.lock().unwrap();
         for path in found {
             if players.iter().any(|p| p.real.as_ref().is_some_and(|r| r.path == path)) {
@@ -477,9 +601,13 @@ impl Pads {
             let Some(mut real) = Real::open(&path, self.0.only.as_deref()) else { continue };
             real.quiet = self.0.quiet.lock().unwrap().contains(&real.identity);
             // The old place, else the first one nobody had, else the first empty one.
-            let seat = players.iter().position(|p| p.real.is_none() && p.identity == real.identity)
-                .or_else(|| players.iter().position(|p| p.real.is_none() && p.identity.is_empty()))
-                .or_else(|| players.iter().position(|p| p.real.is_none()));
+            let free = |i: usize| players[i].real.is_none() && *desk != Desk::Alone(i);
+            let saved = self.0.seats.lock().unwrap();
+            let seat = (0..PLAYERS).find(|i| free(*i) && players[*i].identity == real.identity)
+                .or_else(|| saved.get(&real.identity).map(|n| (*n as usize).wrapping_sub(1)).filter(|i| *i < PLAYERS && free(*i)))
+                .or_else(|| (0..PLAYERS).find(|i| free(*i) && players[*i].identity.is_empty()))
+                .or_else(|| (0..PLAYERS).find(|i| free(*i)));
+            drop(saved);
             let Some(i) = seat else { continue };
             up_to(&mut players, i);
             let p = &mut players[i];
@@ -541,7 +669,7 @@ fn direction(axis: usize, before: i32, now: i32) -> Option<&'static str> {
 /// `press` gets the name of each button and the player's number.
 /// only: controllers whose name begins with this. For tests, which must not take the player's.
 pub fn start(only: Option<String>, press: impl Fn(&'static str, usize) + Send + 'static) -> Pads {
-    let pads = Pads(Arc::new(Inner { players: Default::default(), pass: AtomicBool::new(false), note: Default::default(), quiet: Default::default(), only }));
+    let pads = Pads(Arc::new(Inner { players: Default::default(), pass: AtomicBool::new(false), note: Default::default(), quiet: Default::default(), desk: Default::default(), seats: Default::default(), only }));
     let me = pads.clone();
     std::thread::spawn(move || {
         let (mut tried, mut last) = (HashMap::new(), None::<Instant>);
@@ -564,6 +692,28 @@ pub fn start(only: Option<String>, press: impl Fn(&'static str, usize) + Send + 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keys_are_a_controller() {
+        let pads = Pads::silent();
+        let down = |l: &[&str]| pads.keys(&l.iter().map(|s| s.to_string()).collect());
+        let now = |n: usize| pads.0.players.lock().unwrap()[n].keys;
+        down(&["a", "lsu", "lt", "left"]);
+        assert!(now(0).0[0] && now(0).1 == [0, -32767, 255, 0, 0, 0, -1, 0] && now(1) == State::default());
+        down(&["lsl", "lsr"]); // both directions at once
+        assert_eq!(now(0), State::default());
+        down(&["b"]);
+        pads.seat_keyboard("2").unwrap();
+        assert_eq!(now(0), State::default()); // nothing stays pressed
+        down(&["b"]);
+        assert!(now(1).0[1] && now(0) == State::default());
+        assert_eq!(pads.keyboard_player(), "2");
+        assert!(pads.swap(4, 2)); // a controller takes its number
+        assert_eq!(pads.keyboard_player(), "4");
+        pads.seat_keyboard("off").unwrap();
+        down(&["b"]);
+        assert!(pads.0.players.lock().unwrap().iter().all(|p| p.keys == State::default()));
+        assert!(pads.seat_keyboard("9").is_err());
+    }
     fn event(kind: u16, code: u16, value: i32) -> Raw {
         Raw { time: [0; 2], kind, code, value }
     }

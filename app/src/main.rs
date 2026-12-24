@@ -5,6 +5,8 @@ mod builder;
 mod desktop;
 mod display;
 mod draw;
+mod keyboard;
+mod lights;
 mod music;
 mod pad;
 mod session;
@@ -107,7 +109,7 @@ impl State {
         if !self.focused.get() {
             // The controller belongs to the window in front, except for the Xbox button.
             if name == "guide" && self.api.has_pc() {
-                self.api.standby();
+                self.api.standby(player);
             } else if name == "guide" {
                 std::thread::spawn(desktop::front_korogame);
                 self.window.focus_window();
@@ -117,17 +119,19 @@ impl State {
         if !self.playing.get() {
             self.script(format!("korogameInput({}, {player})", serde_json::json!(name)));
         } else if name == "guide" {
-            self.menu();
+            self.menu(player);
         }
     }
     /// Games get the controllers while they have the screen, Korogame's own menus never share them.
     fn share(&self) {
-        self.api.pads.pass(!self.focused.get() || self.playing.get() && !self.leaving.get());
+        let console = self.focused.get() && self.playing.get() && !self.leaving.get();
+        self.api.pads.pass(!self.focused.get() || console);
+        self.api.keyboard().game(self.game.borrow().as_ref().filter(|_| console).map(|g| g.platform));
     }
-    /// Pauses the game and shows Korogame over it.
-    fn menu(&self) {
+    /// Pauses the game and shows Korogame over it. Only the player who asked for it moves in it, 0 is the keyboard.
+    fn menu(&self, player: usize) {
         self.command("pause");
-        let Some(info) = self.game.borrow().as_ref().map(|g| serde_json::json!({ "id": g.id, "title": g.title, "platform": g.platform, "frozen": true })) else { return };
+        let Some(info) = self.game.borrow().as_ref().map(|g| serde_json::json!({ "id": g.id, "title": g.title, "platform": g.platform, "frozen": true, "player": player })) else { return };
         self.leaving.set(true);
         let raw = self.last_picture();
         self.api.standby_console(info, move || {
@@ -422,9 +426,9 @@ impl ApplicationHandler<Event> for App {
                 if s.playing.get() {
                     use winit::keyboard::{KeyCode, PhysicalKey};
                     match event.physical_key {
-                        PhysicalKey::Code(KeyCode::Escape) if down => s.menu(),
+                        PhysicalKey::Code(KeyCode::Escape) if down => s.menu(0),
                         PhysicalKey::Code(k) if !event.repeat => {
-                            if let Some(g) = &mut *s.game.borrow_mut() {
+                            if !s.api.keyboard().key(&format!("{k:?}"), down) && let Some(g) = &mut *s.game.borrow_mut() {
                                 g.key(k, down);
                             }
                         }
@@ -432,10 +436,16 @@ impl ApplicationHandler<Event> for App {
                     }
                     return;
                 }
-                if let Some(key) = key(&event.logical_key) {
+                // By its place too, for the menu with the keys. Those without a name of their own only count there.
+                let code = match event.physical_key {
+                    winit::keyboard::PhysicalKey::Code(k) => format!("{k:?}").parse().unwrap_or(Code::Unidentified),
+                    _ => Code::Unidentified,
+                };
+                let key = key(&event.logical_key).or((code != Code::Unidentified).then_some(Key::Named(NamedKey::Unidentified)));
+                if let Some(key) = key {
                     let state = if down { KeyState::Down } else { KeyState::Up };
                     view.notify_input_event(InputEvent::Keyboard(KeyboardEvent::new_without_event(
-                        state, key, Code::Unidentified, Location::Standard, Modifiers::default(), event.repeat, false,
+                        state, key, code, Location::Standard, Modifiers::default(), event.repeat, false,
                     )));
                 }
             }
@@ -537,7 +547,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let events = EventLoop::<Event>::with_user_event().build()?;
     let proxy = events.create_proxy();
     let pads = pad::start(std::env::var("KOROGAME_PADS").ok(), move |name, player| drop(proxy.send_event(Event::Button(name.into(), player))));
-    // For tests: --press "4:right 5:a" presses buttons at those seconds.
+    // For tests: --press "4:right 5:a@2" presses buttons at those seconds, with @ as that player.
     if let Some(list) = std::env::args().skip_while(|a| a != "--press").nth(1) {
         let proxy = events.create_proxy();
         std::thread::spawn(move || {
@@ -545,7 +555,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             for (at, name) in list.split(' ').filter_map(|p| p.split_once(':')) {
                 let at = std::time::Duration::from_secs_f32(at.parse().unwrap_or(0.0));
                 std::thread::sleep(at.saturating_sub(start.elapsed()));
-                let _ = proxy.send_event(Event::Button(name.into(), 0));
+                let (name, player) = name.split_once('@').map_or((name, 0), |(n, p)| (n, p.parse().unwrap_or(0)));
+                let _ = proxy.send_event(Event::Button(name.into(), player));
             }
         });
     }

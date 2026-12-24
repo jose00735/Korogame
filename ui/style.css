@@ -243,3 +243,47 @@ body.tunes #hints { color:#fff; transition:opacity .6s } body.tunes.calm #hints 
 .xui.NavButton, .xui.Button { cursor:pointer }
 .xui .gamer { position:absolute; inset:0; width:100%; height:100% }
 body.guiding footer { visibility:hidden }
+
+/* The keyboard with the consoles' buttons */
+#keys { position:fixed; inset:0; z-index:16; display:flex; flex-direction:column; gap:1.5vh; padding:4vh 8vh 10vh; background:var(--back) }
+.keyhead { display:flex; align-items:baseline; gap:4vh }
+.keyhead h2 { font-size:1.8em; font-weight:400 }
+.seats { display:flex; align-items:center; gap:2vh }
+.numbers { display:inline-flex; gap:.6vh }
+.numbers u { text-decoration:none; font-weight:600; min-width:2.2em; text-align:center; padding:.15em .6em; border-radius:.25em; background:#0000001c; color:inherit; cursor:pointer }
+.numbers u:hover { box-shadow:inset 0 0 0 .25vh var(--accent) }
+.numbers u.on { background:var(--accent); color:#fff }
+.keyboard { align-self:center; width:148vh; padding:1.2vh; border-radius:1.2vh; background:#15181a; box-shadow:0 1vh 2.4vh #0006 }
+.keyrow { display:flex; height:7.4vh }
+.cap { position:relative; min-width:0; margin:.35vh; padding:.4vh .7vh; border-radius:.7vh; background:#262b2e; color:#8b969b; overflow:hidden; display:flex; flex-direction:column; justify-content:space-between }
+.sign { width:2.4vh; height:2.4vh; flex:none }
+.cap .sign { align-self:flex-end }
+#keys-said .sign { vertical-align:-.4vh; margin-right:.8vh }
+.cap small { font-size:1.5vh; line-height:1 }
+.cap b { font-size:2.3vh; line-height:1; align-self:flex-end; white-space:nowrap }
+.gap { margin:.35vh }
+.cap.used { color:#fff; background:rgb(var(--c)); text-shadow:0 0 .5vh #000,0 0 .3vh #000 }
+.cap.used::before { content:""; position:absolute; inset:0; z-index:0; background:#15181a; opacity:0 }
+.cap.light { color:#15181a; text-shadow:none }
+.cap > * { position:relative; z-index:1 }
+.keyboard.colors .breathes::before { animation:breath 3.2s ease-in-out infinite }
+.keyboard.tide .used::before { animation:breath 3.6s ease-in-out infinite; animation-delay:var(--at) }
+.keyboard.spark .used::before { opacity:.72 }
+.keyboard.off .used::before { opacity:.45 }
+.cap.hit::before { animation:none !important; opacity:0 !important }
+.cap.hit { box-shadow:0 0 0 .4vh #fff,0 0 2vh #fff }
+.cap.asked { box-shadow:0 0 0 .4vh #fff }
+@keyframes breath { 0%,100% { opacity:.8 } 50% { opacity:0 } }
+#keys-said { min-height:4.2vh; display:flex; align-items:center; justify-content:center; gap:1.5vh; font-size:1.15em }
+#keys-said strong { color:#fff; padding:.1em .8em; border-radius:.3em; text-shadow:0 0 .5vh #000,0 0 .3vh #000 }
+#keys-said small { opacity:.75 }
+.chips { display:grid; grid-template-columns:repeat(6,1fr); gap:.6vh }
+.chip { display:flex; align-items:center; gap:1vh; padding:.5vh 1vh; background:#ffffff80; font-size:1.95vh; min-width:0 }
+.chip i { flex:none; width:1.8vh; height:1.8vh; border-radius:50%; box-shadow:0 0 0 .2vh #0004 }
+.chip span { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.chip b { font-weight:700 }
+.chip b.none { opacity:.5; font-weight:400 }
+.acts { display:flex; gap:.6vh }
+.acts button { flex:auto; background:#ffffff80; font-size:1.95vh; display:flex; justify-content:space-between; gap:1.5vh }
+#keys :is(.chip,.acts button).on { background:var(--accent); color:#fff }
+#keys .chip.asked { box-shadow:inset 0 0 0 .3vh #22282c }

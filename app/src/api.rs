@@ -1,5 +1,5 @@
 //! Answers the interface: its own files, covers, the library and starting games.
-use crate::{Event, HOME, bluetooth::Bluetooth, desktop, music::{self, Music}, pad::Pads, skins, sound, vibration, wifi::Wifi, builder::Builder, display::Formats, session::Session};
+use crate::{Event, HOME, bluetooth::Bluetooth, desktop, keyboard::Keyboard, music::{self, Music}, pad::Pads, skins, sound, vibration, wifi::Wifi, builder::Builder, display::Formats, session::Session};
 use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE};
 use korogame_core::{Game, Platform, console, online, run, saves, sheet, steam, store::Store, ubisoft};
 use serde_json::{Value, json};
@@ -49,6 +49,7 @@ struct Running {
 struct Shared {
     store: Store,
     pads: Pads,
+    keyboard: Keyboard,
     bluetooth: Bluetooth,
     wifi: Wifi,
     proxy: EventLoopProxy<Event>,
@@ -76,7 +77,7 @@ struct Shared {
 
 impl Api {
     pub fn new(proxy: EventLoopProxy<Event>, formats: Formats, pads: Pads) -> io::Result<Api> {
-        let shared = Shared { store: Store::open()?, pads: pads.clone(), bluetooth: Default::default(), wifi: Default::default(), proxy, formats, size: Mutex::default(), starting: AtomicBool::new(false), consoles: Mutex::default(), raise: Mutex::default(), music: Music::default(), pc: Mutex::default(), held: Mutex::default(), still: Mutex::default(), drawn: Default::default(), progress: Mutex::default(), builder: Builder::default(), sounds: Default::default() };
+        let shared = Shared { store: Store::open()?, pads: pads.clone(), keyboard: Keyboard::new(Store::open()?, pads.clone()), bluetooth: Default::default(), wifi: Default::default(), proxy, formats, size: Mutex::default(), starting: AtomicBool::new(false), consoles: Mutex::default(), raise: Mutex::default(), music: Music::default(), pc: Mutex::default(), held: Mutex::default(), still: Mutex::default(), drawn: Default::default(), progress: Mutex::default(), builder: Builder::default(), sounds: Default::default() };
         run::thaw_all(&shared.store);
         pads.quiet(shared.store.ui().no_rumble);
         shared.bluetooth.watch();
@@ -96,6 +97,10 @@ impl Api {
         self.shared.builder.stop();
         self.shared.raise.lock().unwrap().take();
         run::thaw_all(&self.shared.store);
+        self.shared.keyboard.leave();
+    }
+    pub fn keyboard(&self) -> &Keyboard {
+        &self.shared.keyboard
     }
     pub fn has_pc(&self) -> bool {
         !self.shared.pc.lock().unwrap().is_empty()
@@ -105,7 +110,7 @@ impl Api {
         self.shared.held.lock().unwrap().retain(|h| h.0.id != id);
     }
     /// The Xbox button in a Windows game: Korogame comes to the front and the game stops.
-    pub fn standby(&self) {
+    pub fn standby(&self, player: usize) {
         let s = self.shared.clone();
         std::thread::spawn(move || {
             s.raise.lock().unwrap().take();
@@ -125,7 +130,7 @@ impl Api {
             let n = s.keep(picture);
             let meta = s.store.meta(&game.id);
             let pause = run::can_pause(&game, &meta);
-            let info = json!({ "id": game.id, "title": meta.title.as_ref().unwrap_or(&game.title), "platform": "pc", "still": n, "frozen": pause });
+            let info = json!({ "id": game.id, "title": meta.title.as_ref().unwrap_or(&game.title), "platform": "pc", "still": n, "frozen": pause, "player": player });
             let _ = s.proxy.send_event(Event::Standby(info));
             s.wait_drawn(n);
             if let Err(e) = desktop::front_korogame() {
@@ -177,6 +182,7 @@ impl Api {
             "" => Some(("text/html; charset=utf-8", include_str!("../../ui/index.html"))),
             "style.css" => Some(("text/css; charset=utf-8", include_str!("../../ui/style.css"))),
             "guide.js" => Some(("text/javascript; charset=utf-8", include_str!("../../ui/guide.js"))),
+            "keys.js" => Some(("text/javascript; charset=utf-8", include_str!("../../ui/keys.js"))),
             "app.js" => Some(("text/javascript; charset=utf-8", include_str!("../../ui/app.js"))),
             "es.js" => Some(("text/javascript; charset=utf-8", include_str!("../../ui/es.js"))),
             _ => None,
@@ -354,6 +360,7 @@ fn play_console(s: &Shared, g: &Game, spot: bool) -> io::Result<Value> {
     if s.starting.swap(true, Ordering::Relaxed) {
         return Err(io::Error::other("another console game is still starting"));
     }
+    s.pads.ready();
     let size = *s.size.lock().unwrap();
     match Session::start(&s.store, g, spot, size, s.formats.clone(), s.proxy.clone()) {
         Ok(session) => {
@@ -500,6 +507,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
         }
         // Everybody's buttons, for the numbers at the bottom and the test.
         "api/pads" => Ok(s.pads.list()),
+        "api/keys" => s.keyboard.answer(arg("do"), arg("platform"), arg("button"), arg("value")),
         "api/sheet" if arg("sheet") == "pads" => Ok(s.pads.sheet()),
         "api/sheet" if arg("sheet") == "vibration" => Ok(vibration::sheet(&s.pads)),
         "api/sheet" if arg("sheet") == "bluetooth" => Ok(s.bluetooth.sheet()),
@@ -524,7 +532,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
         "api/set" if ["pads", "vibration", "bluetooth", "wifi"].contains(&arg("sheet")) => {
             let (key, value) = (arg("key"), arg("value"));
             match arg("sheet") {
-                "pads" => s.pads.set(key, value).map(|n| (n, s.pads.sheet())),
+                "pads" => s.pads.set(key, value).and_then(|n| s.keyboard.save_seats().map(|()| n)).map(|n| (n, s.pads.sheet())),
                 "vibration" => vibration::set(store, &s.pads, key, value).map(|n| (n, vibration::sheet(&s.pads))),
                 "wifi" => s.wifi.set(key, value).map(|n| (n, s.wifi.sheet())),
                 _ => s.bluetooth.set(key, value).map(|n| (n, s.bluetooth.sheet())),

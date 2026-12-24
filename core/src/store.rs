@@ -58,6 +58,18 @@ pub struct Meta {
     pub whole: Option<bool>,
 }
 
+/// The keyboard as a controller for console games.
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct Keyboard {
+    /// "with": together with player 1's controller, a player's number, or "off".
+    pub player: Option<String>,
+    /// For each console, the key of each button. None: Korogame's own ones.
+    pub keys: BTreeMap<String, BTreeMap<String, String>>,
+    /// What the lights of the keys do.
+    pub lights: Option<String>,
+}
+
 /// What the interface remembers.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,6 +91,9 @@ pub struct Ui {
     pub visual: Option<String>,
     /// Addresses of controllers that do not rumble in games.
     pub no_rumble: Vec<String>,
+    /// The player number of each controller, by its address.
+    pub seats: BTreeMap<String, u8>,
+    pub keyboard: Keyboard,
 }
 
 pub struct Store {

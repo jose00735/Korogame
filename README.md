@@ -30,6 +30,7 @@ Without the package, `./korogame-build setup` does the same inside the project f
 | `./korogame-build steam` | installs the Steam program; asks first |
 | `./korogame-build xbox [zip or folder]` | downloads the latest Xbox 360 system update from Microsoft, or uses your copy, and takes the sounds, start sound, icons and buttons out |
 | `./korogame-build controller` | installs the driver xpadneo for Xbox controllers over Bluetooth; asks first |
+| `./korogame-build lights` / `lights remove` | lets Korogame light the keys of a ROCCAT Vulcan II Mini (the Arch package does this by itself); asks first |
 | `./korogame-build bluetooth` / `bluetooth remove` | lets Korogame wake the Bluetooth adapter up without a password, and settings for controllers; asks first |
 | `./korogame-build music` | builds the music player |
 | `./korogame-build session` / `session remove` | adds Korogame to the login screen, to play without the desktop; asks first |
@@ -72,6 +73,12 @@ The numbers at the bottom right are the players; each lights up while that contr
 **Settings from Windows:** the first time a PC game starts, its graphics settings come along from the Windows partition when it is open. Later changes are left alone. *Proton settings > Take the settings from Windows* does it again; what was here stays beside it as `*.before-korogame`.
 
 **Vibration** (Xbox button > settings > Controllers, or *System > Controllers*) switches it off for single controllers; Korogame remembers them by their address. *Vibrate when a controller connects* is a setting of the driver xpadneo for all Xbox controllers over Bluetooth (`ff_connect_notify`). Only root may change that, so `system/welcome-rumble` does it: two services without any other input, which the player may start without a password.
+
+**The keyboard** plays console games as a controller, on any keyboard: *Controllers > Set up the keyboard* (System, or Xbox button > settings) shows it with the buttons of each console on its keys. Choose a button and press its key, or let Korogame ask for all of them one after another. At the start: WASD left stick, IJKL the four buttons, arrows the directional pad, TFGH right stick. Emulators need no settings: Korogame turns the keys into its virtual controller. PC games keep their own keys.
+
+**Player numbers** count for all console games and are kept: each controller has one, and the keyboard is player 1 to 4, together with player 1 (as at the start), or off. They are only changed with the mouse, so that nobody takes another's place by accident. The menu of the Xbox button (or Esc) obeys only the player who opened it, until it is closed or that controller is gone.
+
+**Lights:** on a ROCCAT Vulcan II Mini the keys in use shine in the colours of the console while its game has the screen: *Console colours* (movement and Start breathe), *Tide* (a wave of light) or *Sparks* (dim keys that flare up, with a ring around). Afterwards the keyboard has its own lights again; one that does not tell what it showed before gets its built-in light, until it is plugged in again. If VulcanGlow has the lights, Korogame leaves them to it.
 
 **System > Bluetooth** finds (when you ask it to), pairs, connects and forgets controllers, and **System > Wi-Fi** does the same with networks, both without a desktop. They talk to BlueZ and NetworkManager, which have to be installed; neither menu ever asks for a password of the system. Wi-Fi passwords are kept only by NetworkManager. Networks that ask for a user name are not supported. Text is written with the controller on a keyboard on the screen.
 
@@ -157,7 +164,7 @@ The engine and the pictures come from [Kororythm](https://github.com/jose00735/K
 | `pcsx2/frontend/` | what gets added to PCSX2: one folder and one line in its CMakeLists. `pcsx2/patches/*.patch` are applied too, if there are any |
 | `emulators/` | the same for the other emulators; `emulators/common/korogame.h` is how they talk to Korogame |
 | `music/` | the music player around Kororythm's engine |
-| `system/` | the services for Bluetooth and for the vibration at the connection, their polkit rule and their test |
+| `system/` | the services for Bluetooth and for the vibration at the connection, their polkit rule and their test, and the rule for the keyboard's lights |
 | `tools/words.js` | lists texts without a Spanish translation in `ui/es.js` |
 | `tools/controller.py` | a pretended controller for those tests |
 | `tools/nested.sh` | tests in an invisible desktop; `KG_SOUND=1` also records the sound, `KG_STRICT=1` uses the real rules for screenshots |
@@ -170,5 +177,7 @@ In the image: `data/sources.json` lists the game folders, `data/meta` what was a
 DuckStation is built from its last version under the GPL (commit `aa955b8`). Later ones forbid changed versions.
 
 PCSX2 (GPL 3) does not accept AI-written contributions: do not send them anything from `pcsx2/`.
+
+The protocol of the keyboard's lights comes from VulcanGlow and from OpenRGB's RoccatVulcanKeyboardController by Mola19 and contributors (GPL 2 or later).
 
 License: GPL 3 or later. The fonts Selawik and Barlow are under the SIL Open Font License, see `ui/fonts/`. Korogame is not connected to Microsoft, Sony, Nintendo, Valve or any of the emulator projects, and contains none of their files.

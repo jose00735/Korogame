@@ -121,7 +121,7 @@ function hints() {
   back();
   document.body.classList.toggle("tunes", playing && !sheet);
   if (!playing || sheet) document.body.classList.remove("calm");
-  const list = testing ? [["B", "Hold to leave"]] : typing() ? [["A", "Letter"], ["X", "Delete"], ["Y", "Space"], ["LB", "Capitals"], ["Start", "Done"], ["B", "Cancel"]] : sheet ? [["A", "Change"], ["B", "Back"]] : playing ? [["A", music?.playing ? "Pause" : "Resume"], ["LB RB", "Songs"], ["X", "Pictures"], ["Y", "Choose music"], ["B", "Back"]] : skinsOpen() ? [["A", "Use"], ["B", "Close"]] : coresOpen() ? [["A", "Select"], ...(building || !ready() ? [] : [["B", "Back"]])] : open ? [["A", "Select"], ["B", paused(open) ? "Korogame menu" : "Back"]]
+  const list = keysOpen() ? keyed.wait ? [["B", "Stop"]] : [["A", "Change"], ["LB RB", "Console"], ["B", "Back"]] : testing ? [["B", "Hold to leave"]] : typing() ? [["A", "Letter"], ["X", "Delete"], ["Y", "Space"], ["LB", "Capitals"], ["Start", "Done"], ["B", "Cancel"]] : sheet ? [["A", "Change"], ["B", "Back"]] : playing ? [["A", music?.playing ? "Pause" : "Resume"], ["LB RB", "Songs"], ["X", "Pictures"], ["Y", "Choose music"], ["B", "Back"]] : skinsOpen() ? [["A", "Use"], ["B", "Close"]] : coresOpen() ? [["A", "Select"], ...(building || !ready() ? [] : [["B", "Back"]])] : open ? [["A", "Select"], ["B", paused(open) ? "Korogame menu" : "Back"]]
     : screen === "home" ? [["A", "Select"], ["X", "Skins"], ["Y", "My games"], ["LB RB", "Section"], ["Start", "Cores"], ...(ui.session ? [] : [["F11", "Full screen"]])]
     : [["A", "Open"], ["B", "Home"], ["X", "Sort: " + sort], ["Y", view === "flow" ? "Icons" : "Cover flow"], ["LB RB", "Platform"]];
   $("#hints").replaceChildren(...list.map(([k, text]) => { const s = el("span", `key-${k.replace(" ", "-")}`); s.append(...k.split(" ").map(k => {
@@ -204,6 +204,8 @@ window.korogameStandby = async p => {
   const g = games.find(g => g.id === p.id);
   waits = [p, ...waits.filter(w => w.id !== p.id)];
   last = p;
+  owner = p.player || deskPlayer();
+  lastPlayer = owner || 1;
   // Whatever menu was open belongs to the time before the game.
   sheet = null; $("#sheet").hidden = true; closeSkins(); closePlayer(); $("#cores").hidden = true; busy = false;
   if (g && ui.guide) { closeDisc(); showStill(p); guiding = { g, away: "opening" }; } else if (g) openDisc(g);
@@ -335,6 +337,21 @@ function guideInput(name) {
   if (did) sound(`guide-${{ move: "btn_focusG", select: "btn_selectG", back: "btn_Back" }[did]}`);
 }
 let lastPlayer = 1;
+// The menu of the Xbox button, or of Escape, obeys only the player who opened it. The mouse always works.
+let owner = null, desk = "with", refusedAt = 0;
+const deskPlayer = () => desk === "with" ? 1 : +desk || 0; // whose place the keyboard has; 0: nobody's
+const ownedMenu = () => ui.guide ? !!guiding : playing || !!(open && paused(open));
+// Everybody may again when that menu is closed, or when its player's controller is gone.
+function strangers() {
+  if (ownedMenu() && (owner === deskPlayer() || players.some(p => p.player === owner))) return false;
+  owner = null;
+  return true;
+}
+function refuse() {
+  if (Date.now() - refusedAt < 3000 || sheet) return;
+  refusedAt = Date.now();
+  say(owner ? `Player ${owner} opened this menu` : "This menu was opened with the keyboard");
+}
 function guide() {
   if (ui.guide) {
     if (!guiding) return openGuide(null);
@@ -518,7 +535,7 @@ function step(d) {
 }
 const columns = () => view === "grid" ? getComputedStyle($("#shelf")).gridTemplateColumns.split(" ").length : 1;
 // The program turns controller buttons into the same names.
-const route = name => name === "guide" ? testing || guide() : guideIn() ? guideInput(name) : testing ? null : typing() ? boardInput(name) : sheet ? sheetInput(name) : playing ? playerInput(name) : skinsOpen() ? skinInput(name) : coresOpen() ? coreInput(name) : screen === "home" && !open ? homeInput(name) : ({
+const route = name => name === "guide" ? testing || keysOpen() || guide() : keysOpen() ? keysInput(name) : guideIn() ? guideInput(name) : testing ? null : typing() ? boardInput(name) : sheet ? sheetInput(name) : playing ? playerInput(name) : skinsOpen() ? skinInput(name) : coresOpen() ? coreInput(name) : screen === "home" && !open ? homeInput(name) : ({
   left: () => open || step(-1), right: () => open || step(1),
   up: () => step(open ? -1 : -columns()), down: () => step(open ? 1 : columns()),
   a: () => open ? $("#actions").children[menuAt].click() : shown[at] && openDisc(shown[at]),
@@ -532,7 +549,11 @@ const route = name => name === "guide" ? testing || guide() : guideIn() ? guideI
 const place3 = () => [screen, open?.id, sheet?.name, !!sheet?.browse, skinsOpen(), coresOpen(), playing, view, sort].join();
 const spot = () => [where, chosen[homeList[where]?.id], at, platform, menuAt, sheet?.at, skinAt, coreAt, keyAt].join();
 window.korogameInput = (name, player) => {
-  if (player) lit(player), lastPlayer = player;
+  if (player) lit(player);
+  const who = player || deskPlayer();
+  if (owner !== null && !strangers() && who !== owner) return refuse();
+  lastPlayer = who || lastPlayer;
+  if (name === "guide" && !ownedMenu()) owner = who;
   if (!$("#boot").hidden) return endBoot();
   const page = where, a = place3(), b = spot(), tray = open;
   const own = ui.guide && (guideIn() || name === "guide");
@@ -585,6 +606,7 @@ addEventListener("keydown", e => {
     if (e.key === "Enter" || e.key === "Escape") { e.preventDefault(); endEdit(e.key === "Enter"); }
     return;
   }
+  if (keysOpen() && keysKey(e)) return;
   if (testing) { if (e.key === "Escape") closeTester(); return; }
    if (KEYS[e.key]) { e.preventDefault(); korogameInput(KEYS[e.key]); } });
 addEventListener("wheel", e => { if (view === "flow" && screen === "library" && !open && !sheet && !coresOpen()) step(Math.sign(e.deltaY)); });
@@ -938,7 +960,7 @@ async function openSheet(name, id, over) {
 // Menus that change by themselves, such as the list of Wi-Fi networks. The chosen row stays chosen.
 setInterval(async () => {
   const s = sheet;
-  if (!s || !s.data.live || s.edit || s.ask !== undefined || s.browse || s.working || testing || document.body.classList.contains("asleep")) return;
+  if (!s || !s.data.live || s.edit || s.ask !== undefined || s.browse || s.working || testing || keysOpen() || document.body.classList.contains("asleep")) return;
   const now = await api("sheet", sheetArgs()).catch(() => null);
   if (!now || sheet !== s || s.edit || s.ask !== undefined || s.working || JSON.stringify(now) === JSON.stringify(s.data)) return;
   const row = s.data.rows[s.at], of = r => r?.key?.replace(/^(on|off|pair):/, ""), i = now.rows.findIndex(r => r.key && of(r) === of(row)), top = $("#sheet-rows").scrollTop;
@@ -1003,7 +1025,8 @@ function drawSheet() {
       b.append(p, el("strong", "", r.label, true), el("small", "", r.sub, true));
     } else b.append(el("span", "", r.own ? r.label : s.ask === i ? `${r.label}? Press again to do it` : r.label, r.own));
     if (/^(action|player)$/.test(r.kind) && r.shown) b.append(el("b", "", r.shown));
-    if (r.kind === "choice") b.append(el("b", "", (r.options.find(o => o[0] === r.value) || r.options[0])[1]));
+    if (r.mouse) b.append(seatButtons(r.options, r.value, v => { s.at = i; change(r.key, v); }));
+    else if (r.kind === "choice") b.append(el("b", "", (r.options.find(o => o[0] === r.value) || r.options[0])[1]));
     if (r.kind === "file") b.append(el("b", "", r.value || "Choose", !!r.value));
     if (r.kind === "text") {
       if (s.edit && s.at === i) {
@@ -1101,6 +1124,8 @@ function runRow(d) {
   else if (r.kind === "open" && /^music/.test(r.sheet)) openSheet(r.sheet, r.id, sheet);
   else if (r.kind === "open") openSheet(r.sheet, NAMES[r.sheet] || /^(import-|pads|vibration|bluetooth|wifi|sounds|language|platforms|steam)/.test(r.sheet) ? undefined : sheet.id, sheet);
   else if (r.kind === "tester") openTester();
+  else if (r.kind === "keys") openKeys();
+  else if (r.mouse) say("Player numbers are chosen with the mouse");
   else if (r.kind === "text") { sheet.edit = true; keyAt = 13; drawSheet(); }
   else if (r.kind === "choice") {
     const i = r.options.findIndex(o => o[0] === r.value);
@@ -1293,7 +1318,8 @@ function lit(n) {
 }
 async function lookPads() {
   if (window.KOROGAME_DEMO) return;
-  const { pads } = await api("pads").catch(() => ({ pads: players }));
+  const { pads, keyboard } = await api("pads").catch(() => ({ pads: players }));
+  desk = keyboard || desk;
   const names = l => l.map(p => p.player + p.name).join();
   if (names(pads) === names(players)) return;
   const before = players;
