@@ -69,7 +69,8 @@ Korogame takes every controller for itself and gives games its own ones, one for
 
 The numbers at the bottom right are the players; each lights up while that controller is used. **System > Controllers** changes the order, lets a controller rumble, and has a test that shows every button, stick and trigger. A controller that falls asleep keeps its number.
 
-- **Settings from Windows**: the first time a PC game starts, its graphics settings come along from the Windows partition when it is open. Later changes are left alone. *Proton settings > Take the settings from Windows* does it again; what was here stays beside it as `*.before-korogame`.
+**Settings from Windows:** the first time a PC game starts, its graphics settings come along from the Windows partition when it is open. Later changes are left alone. *Proton settings > Take the settings from Windows* does it again; what was here stays beside it as `*.before-korogame`.
+
 **Vibration** (Xbox button > settings > Controllers, or *System > Controllers*) switches it off for single controllers; Korogame remembers them by their address. *Vibrate when a controller connects* is a setting of the driver xpadneo for all Xbox controllers over Bluetooth (`ff_connect_notify`). Only root may change that, so `system/welcome-rumble` does it: two services without any other input, which the player may start without a password.
 
 **System > Bluetooth** finds (when you ask it to), pairs, connects and forgets controllers, and **System > Wi-Fi** does the same with networks, both without a desktop. They talk to BlueZ and NetworkManager, which have to be installed; neither menu ever asks for a password of the system. Wi-Fi passwords are kept only by NetworkManager. Networks that ask for a user name are not supported. Text is written with the controller on a keyboard on the screen.
