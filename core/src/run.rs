@@ -97,6 +97,11 @@ fn processes(store: &Store, id: &str) -> Vec<(i32, String)> {
         env.split(|b| *b == 0).any(mine).then(|| (pid, fs::read_to_string(d.path().join("comm")).unwrap_or_default().trim().to_string()))
     }).collect()
 }
+/// What these programs have in memory, in bytes.
+pub fn memory(pids: impl IntoIterator<Item = i32>) -> u64 {
+    let of = |pid: i32| fs::read_to_string(format!("/proc/{pid}/status")).ok()?.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().split(' ').next()?.parse::<u64>().ok());
+    pids.into_iter().filter_map(of).sum::<u64>() << 10
+}
 /// The launcher stays until the game ends; Wine's own services may stay longer and do not count.
 pub fn running(store: &Store, id: &str) -> bool {
     processes(store, id).iter().any(|(_, name)| name.starts_with("python") || name.starts_with("umu-run") || name.starts_with("proton"))

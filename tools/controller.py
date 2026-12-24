@@ -4,12 +4,15 @@
 + holds a button, - lets it go. Buttons: a b x y lb rb back start guide up down left right.
 Korogame has to run with KOROGAME_PADS=KGTEST. Nothing is pressed before it has this controller for itself, and what
 it hands on to games is taken here unless --play is given: other programs of the player, such as Steam, see nothing.
-"<seconds>:release" stops that; the next presses wait until a game has taken Korogame's controllers for itself."""
+"<seconds>:release" stops that; the next presses wait until a game has taken Korogame's controllers for itself. Emulators do not do
+that by themselves (EVIOCGRAB, for example with an LD_PRELOAD helper), and it has to be released before the game starts."""
 import fcntl, glob, os, struct, sys, time
 
 KEYS = dict(a=0x130, b=0x131, x=0x133, y=0x134, lb=0x136, rb=0x137, back=0x13a, start=0x13b, guide=0x13c, ls=0x13d, rs=0x13e)
 HATS = dict(left=(16, -1), right=(16, 1), up=(17, -1), down=(17, 1))
 GRAB = 0x40044590
+# As the xpadneo driver names an Xbox One controller over Bluetooth: the same as a wired Xbox 360 one.
+PRODUCT = 0x028e
 
 def device():
     fd = os.open("/dev/uinput", os.O_WRONLY)
@@ -19,7 +22,7 @@ def device():
         low, high = (0, 255) if axis in (2, 5) else (-1, 1) if axis > 5 else (-32768, 32767)
         fcntl.ioctl(fd, 0x40045567, axis)
         fcntl.ioctl(fd, 0x401c5504, struct.pack("Hxx6i", axis, 0, low, high, 0, 0, 0))
-    fcntl.ioctl(fd, 0x405c5503, struct.pack("4H80sI", 5, 0x045e, 0x02fd, 1, b"KGTEST pad", 0))
+    fcntl.ioctl(fd, 0x405c5503, struct.pack("4H80sI", 5, 0x045e, PRODUCT, 1, b"KGTEST pad", 0))
     fcntl.ioctl(fd, 0x5501)
     return fd
 

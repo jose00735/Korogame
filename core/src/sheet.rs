@@ -19,6 +19,10 @@ pub fn text(key: &str, label: &str, value: &str, help: &str) -> Value {
 pub fn action(key: &str, label: &str, help: &str) -> Value {
     json!({ "kind": "action", "key": key, "label": label, "help": help })
 }
+/// Stands above the rows of one kind. `own`: a name, which is never translated.
+pub fn heading(label: &str, own: bool) -> Value {
+    json!({ "kind": "head", "label": label, "own": own })
+}
 /// Asks before it is done.
 pub fn careful(key: &str, label: &str, help: &str) -> Value {
     json!({ "kind": "action", "key": key, "label": label, "help": help, "confirm": true })

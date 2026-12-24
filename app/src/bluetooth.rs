@@ -1,10 +1,10 @@
 //! Bluetooth without a desktop: finds, pairs, connects and forgets controllers through BlueZ, Linux' Bluetooth service.
-use korogame_core::sheet::{action, careful, choice};
+use korogame_core::sheet::{action, careful, choice, heading};
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zbus::blocking::{Connection, Proxy, connection::Builder};
@@ -30,8 +30,8 @@ struct Inner {
     /// There was an adapter since the start of Korogame.
     had: AtomicBool,
     searching: AtomicBool,
-    /// Connect the first new controller that the search finds.
-    any: AtomicBool,
+    /// What the search is for, a number of `WANT`.
+    want: AtomicU8,
     /// What happens in the background, or went wrong there, for the menu.
     news: Mutex<String>,
     /// When the adapter was last repaired without being asked.
@@ -76,14 +76,93 @@ struct Device {
     path: String,
     address: String,
     name: String,
-    icon: String,
+    kind: Kind,
     paired: bool,
     connected: bool,
     signal: Option<i16>,
     battery: Option<u8>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind { Controller, Speaker, Headphones, Television, Keyboard, Mouse, Phone, Computer, Watch, Other }
+/// The parts of the menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Group { Controllers, Sound, Input, Rest }
+const GROUPS: [(Group, &str); 4] = [(Group::Controllers, "Controllers"), (Group::Sound, "Speakers and headphones"), (Group::Input, "Keyboards and mice"), (Group::Rest, "Phones, computers and others")];
+/// What a search is for: a new device of the first two is connected as soon as it is found.
+const WANT: [Option<Group>; 3] = [None, Some(Group::Controllers), Some(Group::Sound)];
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Controller => "Controller", Kind::Speaker => "Speaker", Kind::Headphones => "Headphones", Kind::Television => "Television", Kind::Keyboard => "Keyboard",
+            Kind::Mouse => "Mouse", Kind::Phone => "Phone", Kind::Computer => "Computer", Kind::Watch => "Watch", Kind::Other => "Other device",
+        }
+    }
+    fn group(self) -> Group {
+        match self {
+            Kind::Controller => Group::Controllers,
+            Kind::Speaker | Kind::Headphones => Group::Sound,
+            Kind::Keyboard | Kind::Mouse => Group::Input,
+            _ => Group::Rest,
+        }
+    }
+    /// Devices say it in several ways, and no single one is always there: the kind of device (classic Bluetooth),
+    /// the appearance (Bluetooth LE), what they can do, and the name.
+    fn of(name: &str, icon: &str, class: u32, appearance: u16, uuids: &[String]) -> Kind {
+        let n = name.to_lowercase();
+        let named = |words: &[&str]| words.iter().any(|w| n.contains(w));
+        let listens = named(&["headphone", "headset", "earbud", "buds", "airpods", "earphone", "auricular", "wh-1000", "wf-1000", "wh-ch"]);
+        let sound = if listens { Kind::Headphones } else { Kind::Speaker };
+        let said = match (class >> 8 & 31, class >> 2 & 63) {
+            (1, _) => Some(Kind::Computer),
+            (2, _) => Some(Kind::Phone),
+            (4, 1 | 2 | 6) => Some(Kind::Headphones),
+            (4, 9 | 11..=15) => Some(Kind::Television), // set-top boxes, displays, recorders
+            (4, 4) => None, // microphone
+            (4, _) => Some(sound),
+            (5, minor) => match (minor & 15, minor >> 4) { (1 | 2, _) => Some(Kind::Controller), (_, 1 | 3) => Some(Kind::Keyboard), (_, 2) => Some(Kind::Mouse), _ => None },
+            (7, 1) => Some(Kind::Watch),
+            _ => None,
+        };
+        let looks = || match (appearance >> 6, appearance & 63) {
+            (1, _) => Some(Kind::Phone),
+            (2, _) => Some(Kind::Computer),
+            (3, _) => Some(Kind::Watch),
+            (5, _) => Some(Kind::Television),
+            (15, 1) => Some(Kind::Keyboard),
+            (15, 2) => Some(Kind::Mouse),
+            (15, 3 | 4) => Some(Kind::Controller),
+            (0x21, _) => Some(Kind::Speaker),
+            (0x25, _) => Some(Kind::Headphones),
+            _ => None,
+        };
+        let drawn = || match icon {
+            "input-gaming" => Some(Kind::Controller),
+            "input-keyboard" => Some(Kind::Keyboard),
+            "input-mouse" | "input-tablet" => Some(Kind::Mouse),
+            "audio-headset" | "audio-headphones" => Some(Kind::Headphones),
+            "video-display" => Some(Kind::Television),
+            i if i.starts_with("audio") => Some(sound),
+            "phone" => Some(Kind::Phone),
+            "computer" => Some(Kind::Computer),
+            _ => None,
+        };
+        // A television or a phone can also play sound, but has said what it is by now.
+        let can = || {
+            let has = |list: &[&str]| uuids.iter().any(|u| list.contains(&u.get(4..8).unwrap_or("").to_lowercase().as_str()));
+            if has(&["110b", "184e"]) { Some(sound) } else if has(&["1108", "111e"]) { Some(Kind::Headphones) } else { None }
+        };
+        let called = || {
+            let pad = ["controller", "gamepad", "game pad", "joy-con", "joycon", "joystick", "dualsense", "dualshock", "8bitdo", "stadia", "gamesir", "nimbus"];
+            if named(&pad) { Some(Kind::Controller) } else if listens { Some(Kind::Headphones) } else if named(&["speaker", "soundbar", "soundcore", "boombox", "altavoz", "parlante", "jbl"]) { Some(Kind::Speaker) } else if named(&["keyboard", "teclado"]) { Some(Kind::Keyboard) } else if named(&["mouse"]) { Some(Kind::Mouse) } else { None }
+        };
+        said.or_else(looks).or_else(drawn).or_else(can).or_else(called).unwrap_or(Kind::Other)
+    }
+}
 fn text(p: &Props, k: &str) -> String {
     p.get(k).and_then(|v| <&str>::try_from(v).ok()).unwrap_or("").to_string()
+}
+fn number(p: &Props, k: &str) -> u32 {
+    p.get(k).and_then(|v| u32::try_from(v).ok().or_else(|| u16::try_from(v).ok().map(u32::from))).unwrap_or(0)
 }
 fn yes(p: &Props, k: &str) -> bool {
     p.get(k).and_then(|v| bool::try_from(v).ok()).unwrap_or(false)
@@ -94,27 +173,17 @@ fn devices(all: &Objects, adapter: &str) -> Vec<Device> {
         let p = i.get(DEVICE)?;
         // Without a name there is only an address, which tells nobody anything.
         let name = text(p, "Name");
+        let uuids: Vec<String> = p.get("UUIDs").and_then(|v| v.try_clone().ok()?.try_into().ok()).unwrap_or_default();
         let d = Device {
-            path: path.to_string(), address: text(p, "Address"), icon: text(p, "Icon"), paired: yes(p, "Paired"), connected: yes(p, "Connected"),
+            path: path.to_string(), address: text(p, "Address"), kind: Kind::of(&name, &text(p, "Icon"), number(p, "Class"), number(p, "Appearance") as u16, &uuids), paired: yes(p, "Paired"), connected: yes(p, "Connected"),
             signal: p.get("RSSI").and_then(|v| i16::try_from(v).ok()),
             battery: i.get("org.bluez.Battery1").and_then(|b| u8::try_from(b.get("Percentage")?).ok()),
             name: if name.is_empty() { text(p, "Alias") } else { name.clone() },
         };
         (d.paired || !name.is_empty()).then_some(d)
     }).collect();
-    out.sort_by_key(|d| (d.icon != "input-gaming", !d.connected, -(d.signal.unwrap_or(-200) as i32), d.name.clone()));
+    out.sort_by_key(|d| (d.kind.group() as u8, !d.connected, !d.paired, -(d.signal.unwrap_or(-200) as i32), d.name.clone()));
     out
-}
-fn kind(icon: &str) -> &'static str {
-    match icon {
-        "input-gaming" => "Controller",
-        "input-keyboard" => "Keyboard",
-        "input-mouse" => "Mouse",
-        i if i.starts_with("audio") => "Sound",
-        "phone" => "Phone",
-        "computer" => "Computer",
-        _ => "Other device",
-    }
 }
 fn explain(e: &zbus::Error) -> String {
     let t = e.to_string();
@@ -134,6 +203,35 @@ fn explain(e: &zbus::Error) -> String {
     }
 }
 
+/// The devices, each kind under its heading. New ones that are neither controllers nor for sound only with `all_new`.
+fn device_rows(list: &[Device], all_new: bool, waiting: Option<Group>) -> Vec<Json> {
+    let mut rows = vec![];
+    for (group, title) in GROUPS {
+        let main = matches!(group, Group::Controllers | Group::Sound);
+        let mine: Vec<&Device> = list.iter().filter(|d| d.kind.group() == group && (d.paired || main || all_new)).collect();
+        if mine.is_empty() && !main {
+            continue;
+        }
+        rows.push(heading(title, false));
+        for d in &mine {
+            let state = match (d.paired, d.connected, d.battery) { (false, ..) => "New".into(), (_, true, Some(b)) => format!("Connected, battery {b}%"), (_, true, None) => "Connected".into(), _ => "Not connected".into() };
+            let (key, word) = if !d.paired { ("pair", "Pair") } else if d.connected { ("off", "Disconnect") } else { ("on", "Connect") };
+            let mut row = action(&format!("{key}:{}", d.path), &format!("{word} {}", d.name), &format!("{}. {state}", d.kind.name()));
+            row["shown"] = json!(state);
+            rows.push(row);
+            if d.paired {
+                rows.push(careful(&format!("forget:{}", d.path), &format!("Forget {}", d.name), "It has to be paired again afterwards"));
+            }
+        }
+        match group {
+            Group::Controllers => rows.push(action("any", if waiting == Some(group) { "Waiting for a controller" } else { "Add a controller" }, "Connects the first new controller that is in pairing mode")),
+            Group::Sound => rows.push(action("any-sound", if waiting == Some(group) { "Waiting for a speaker or headphones" } else { "Add a speaker or headphones" }, "Connects the first new one that is in pairing mode")),
+            _ => {}
+        }
+    }
+    rows
+}
+
 /// The driver found an adapter. Without one, Linux does not even start its Bluetooth service.
 fn driver() -> bool {
     std::fs::read_dir("/sys/class/bluetooth").is_ok_and(|mut d| d.next().is_some())
@@ -144,6 +242,25 @@ const NOT_SET_UP: &str = "Korogame may not repair Bluetooth yet. Once, in a term
 fn readable(address: &str) -> bool {
     let all = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default().to_lowercase();
     all.split("\n\n").any(|d| d.contains(&format!("uniq={}", address.to_lowercase())) && d.contains(" js"))
+}
+
+/// The number of a Bluetooth sound output in PipeWire's list, by its address.
+fn output(status: &str, address: &str) -> Option<String> {
+    let name = format!("bluez_output.{}", address.replace(':', "_"));
+    let line = status.lines().find(|l| l.contains(&name))?;
+    line.split_whitespace().find_map(|w| w.strip_suffix('.').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))).map(str::to_string)
+}
+/// Lets the sound come out of a speaker that was just connected. It takes PipeWire a moment to make an output of it.
+fn sound_to(address: &str) -> bool {
+    let wpctl = |args: &[&str]| std::process::Command::new("wpctl").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    for _ in 0..25 {
+        let Some(status) = wpctl(&["status", "--name"]) else { return false };
+        if let Some(n) = output(&status, address) {
+            return wpctl(&["set-default", &n]).is_some();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    false
 }
 
 impl Bluetooth {
@@ -236,23 +353,20 @@ impl Bluetooth {
         }
         *self.0.looked.lock().unwrap() = Some(Instant::now());
         let list = devices(&all, &adapter);
-        for d in list.iter().filter(|d| d.paired) {
-            let state = match (d.connected, d.battery) { (true, Some(b)) => format!("Connected, battery {b}%"), (true, None) => "Connected".into(), _ => "Not connected".into() };
-            let (key, word) = if d.connected { ("off", "Disconnect") } else { ("on", "Connect") };
-            rows.push(action(&format!("{key}:{}", d.path), &format!("{word} {}", d.name), &format!("{}. {state}", kind(&d.icon))));
-            rows.push(careful(&format!("forget:{}", d.path), &format!("Forget {}", d.name), "It has to be paired again afterwards"));
-        }
-        for d in list.iter().filter(|d| !d.paired) {
-            rows.push(action(&format!("pair:{}", d.path), &format!("Pair {}", d.name), &format!("{}. New", kind(&d.icon))));
-        }
         let searching = self.0.searching.load(Ordering::Relaxed);
-        let any = searching && self.0.any.load(Ordering::Relaxed);
-        rows.insert(1, action("any", if any { "Waiting for a controller" } else { "Add a controller" }, "Connects the first new controller that is in pairing mode"));
-        rows.insert(2, action("search", if searching && !any { "Searching" } else { "Search for all devices" }, "For half a minute, or until you leave this menu"));
+        let want = WANT[self.0.want.load(Ordering::Relaxed) as usize];
+        // After a search for everything also the new phones and televisions of the neighbours are there.
+        let all_new = want.is_none() && self.0.until.lock().unwrap().is_some();
+        rows.extend(device_rows(&list, all_new, want.filter(|_| searching)));
+        rows.push(heading("Other devices", false));
+        rows.push(action("search", if searching && want.is_none() { "Searching" } else { "Search for all devices" }, "For half a minute, or until you leave this menu"));
         rows.push(careful("repair", "Repair Bluetooth", "For when nothing connects any more: starts the adapter and Bluetooth again"));
         let news = Some(self.0.news.lock().unwrap().clone()).filter(|n| !n.is_empty());
         if !searching {
             return show(news.into_iter().chain(["Known controllers connect by themselves when you switch them on".into(), "For a new one, choose Add a controller".into()]).collect(), rows);
+        }
+        if want == Some(Group::Sound) {
+            return show(vec!["Searching. Put the speaker or the headphones into pairing mode:".into(), "Hold their Bluetooth or power button until the light flashes or they say so".into(), "It is connected as soon as it is found, and the sound moves there".into()], rows);
         }
         show(vec![
             "Searching. Put the controller into pairing mode:".into(),
@@ -274,8 +388,8 @@ impl Bluetooth {
                 a.call::<_, _, ()>("StartDiscovery", &())?;
                 while me.0.looked.lock().unwrap().is_some_and(|l| l.elapsed() < Duration::from_secs(5)) && me.0.until.lock().unwrap().is_some_and(|u| Instant::now() < u) {
                     std::thread::sleep(Duration::from_millis(250));
-                    if me.0.any.load(Ordering::Relaxed) {
-                        let new = devices(&Self::objects(&bus)?, &adapter).into_iter().find(|d| d.icon == "input-gaming" && !d.paired && d.signal.is_some());
+                    if let Some(want) = WANT[me.0.want.load(Ordering::Relaxed) as usize] {
+                        let new = devices(&Self::objects(&bus)?, &adapter).into_iter().find(|d| d.kind.group() == want && !d.paired && d.signal.is_some());
                         if let Some(d) = new {
                             // On its own thread: it waits for the end of this search.
                             let me = me.clone();
@@ -319,11 +433,11 @@ impl Bluetooth {
             }
             return Err(other("Bluetooth could not be switched"));
         }
-        if key == "search" || key == "any" {
+        if let Some(want) = ["search", "any", "any-sound"].iter().position(|k| *k == key) {
             self.0.news.lock().unwrap().clear();
-            self.0.any.store(key == "any", Ordering::Relaxed);
+            self.0.want.store(want as u8, Ordering::Relaxed);
             *self.0.looked.lock().unwrap() = Some(Instant::now());
-            *self.0.until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(if key == "any" { 60 } else { 30 }));
+            *self.0.until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(if want > 0 { 60 } else { 30 }));
             self.search(adapter.clone());
             return Ok("Searching".into());
         }
@@ -391,7 +505,10 @@ impl Bluetooth {
     }
     /// Connected is not enough: some controllers need their driver.
     fn check(&self, d: &Device) -> io::Result<String> {
-        if d.icon == "input-gaming" && !d.address.is_empty() {
+        if d.kind.group() == Group::Sound && sound_to(&d.address) {
+            return Ok(format!("{} is connected and plays the sound", d.name));
+        }
+        if d.kind == Kind::Controller && !d.address.is_empty() {
             for i in 0.. {
                 if readable(&d.address) {
                     break;
@@ -436,6 +553,39 @@ mod tests {
         let names: Vec<String> = devices(&all, "/org/bluez/hci0").into_iter().map(|d| d.name).collect();
         assert_eq!(names, ["Pad", "Near", "Phone"]);
         assert!(devices(&all, "/org/bluez/hci1").is_empty());
+    }
+    #[test]
+    fn kinds() {
+        let u = |list: &[&str]| list.iter().map(|x| format!("0000{x}-0000-1000-8000-00805f9b34fb")).collect::<Vec<_>>();
+        // An Xbox One controller, a loudspeaker, a car's hands-free set, a keyboard and a mouse with classic Bluetooth
+        assert_eq!(Kind::of("Xbox Wireless Controller", "input-gaming", 0x508, 0, &u(&["1124"])), Kind::Controller);
+        assert_eq!(Kind::of("[AV] MX-T50", "audio-card", 0x240414, 0, &u(&["110a", "110b"])), Kind::Speaker);
+        assert_eq!(Kind::of("WH-1000XM4", "audio-headset", 0x240404, 0, &[]), Kind::Headphones);
+        assert_eq!(Kind::of("K380", "", 0x2540, 0, &[]), Kind::Keyboard);
+        assert_eq!(Kind::of("MX", "", 0x2580, 0, &[]), Kind::Mouse);
+        // Its services can play sound too, and still it is a phone
+        assert_eq!(Kind::of("My phone", "phone", 0x5a020c, 0, &u(&["110a", "110b"])), Kind::Phone);
+        // Bluetooth LE: only an appearance; and those that say nothing but their name
+        assert_eq!(Kind::of("Pad", "", 0, 0x03c4, &[]), Kind::Controller);
+        assert_eq!(Kind::of("DualSense Wireless Controller", "", 0, 0, &[]), Kind::Controller);
+        assert_eq!(Kind::of("Galaxy Buds2", "", 0, 0, &[]), Kind::Headphones);
+        assert_eq!(Kind::of("Thing", "", 0, 0, &u(&["110b"])), Kind::Speaker);
+        assert_eq!(Kind::of("[TV] Living room", "video-display", 0x08043c, 0, &u(&["110b"])), Kind::Television);
+        assert_eq!(Kind::of("Lamp", "", 0, 0, &[]), Kind::Other);
+    }
+    #[test]
+    fn each_in_its_part() {
+        let d = |name: &str, kind, paired| Device { path: name.into(), address: String::new(), name: name.into(), kind, paired, connected: false, signal: None, battery: None };
+        let list = [d("Pad", Kind::Controller, true), d("Box", Kind::Speaker, false), d("TV", Kind::Television, false)];
+        let labels = |all| device_rows(&list, all, None).iter().map(|r| r["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(labels(false), ["Controllers", "Connect Pad", "Forget Pad", "Add a controller", "Speakers and headphones", "Pair Box", "Add a speaker or headphones"]);
+        assert_eq!(labels(true)[7..], ["Phones, computers and others", "Pair TV"]);
+    }
+    #[test]
+    fn finds_the_output() {
+        let status = " ├─ Sinks:\n │  *   64. alsa_output.pci-0000 [vol: 0.75]\n │      91. bluez_output.AA_BB_CC_DD_EE_FF.1 [vol: 0.50]\n";
+        assert_eq!(output(status, "AA:BB:CC:DD:EE:FF").as_deref(), Some("91"));
+        assert_eq!(output(status, "AA:BB:CC:DD:EE:00"), None);
     }
     #[test]
     fn refuses_strangers() {

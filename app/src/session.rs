@@ -6,7 +6,9 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::KeyCode;
 
@@ -18,8 +20,11 @@ pub struct Session {
     pub title: String,
     pub platform: Platform,
     pub engine: &'static str,
-    child: Child,
+    pub pid: u32,
+    child: Arc<Mutex<Child>>,
     input: ChildStdin,
+    /// It was told to end: what it complains about from then on is nobody's concern.
+    ending: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -49,25 +54,42 @@ impl Session {
         drop(theirs);
         let (input, output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let engine = console.engine;
+        let ending = Arc::new(AtomicBool::new(false));
+        let ending_ = ending.clone();
         std::thread::spawn(move || {
             let mut said = false;
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                     said |= v["event"] == "exit" || v["event"] == "error";
+                    if v["event"] == "error" && ending_.load(Ordering::Relaxed) {
+                        eprintln!("{engine}, while it ended: {v}");
+                        continue;
+                    }
                     let _ = proxy.send_event(Event::Emulator(number, v));
                 }
             }
-            if !said {
+            if !said && !ending_.load(Ordering::Relaxed) {
                 let _ = proxy.send_event(Event::Emulator(number, serde_json::json!({ "event": "error", "text": format!("{engine} stopped unexpectedly. Its last messages are in Korogame's folder logs") })));
             }
             let _ = proxy.send_event(Event::Ended(number));
         });
-        Ok(Session { server, number, id: game.id.clone(), title: game.title.clone(), platform: game.platform, engine: console.engine, child, input })
+        Ok(Session { server, number, id: game.id.clone(), title: game.title.clone(), platform: game.platform, engine: console.engine, pid: child.id(), child: Arc::new(Mutex::new(child)), input, ending })
     }
 
     /// A command for the emulator, see emulators/common/korogame.h.
     pub fn send(&mut self, command: &str) {
         let _ = writeln!(self.input, "{command}");
+    }
+    /// "stop" or "park", which keeps the exact spot. An emulator that is not done in time is ended by force, so the
+    /// end always comes.
+    pub fn end(&mut self, command: &str) {
+        self.send(command);
+        if self.ending.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let (child, engine) = (self.child.clone(), self.engine);
+        let patience = Duration::from_secs(if command == "park" { 25 } else { 12 });
+        std::thread::spawn(move || ended(&child, patience, engine));
     }
     pub fn key(&mut self, key: KeyCode, down: bool) {
         if let Some(code) = scancode(key) {
@@ -75,9 +97,25 @@ impl Session {
         }
     }
     /// After `Event::Ended`.
-    pub fn finish(mut self) {
-        std::thread::spawn(move || self.child.wait());
+    pub fn finish(self) {
+        let (child, engine) = (self.child, self.engine);
+        std::thread::spawn(move || ended(&child, Duration::from_secs(5), engine));
     }
+}
+/// Waits for the end of an emulator, but not for ever. Returns whether it had to be forced.
+fn ended(child: &Mutex<Child>, patience: Duration, engine: &str) -> bool {
+    let begin = std::time::Instant::now();
+    while begin.elapsed() < patience {
+        if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("{engine} did not end within {} s and was forced to", patience.as_secs());
+    let mut child = child.lock().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    true
 }
 
 /// SDL's numbers for the keys, which are the USB ones.
@@ -97,6 +135,14 @@ fn scancode(k: KeyCode) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_end_comes() {
+        let run = |c: &str| Mutex::new(Command::new("sh").args(["-c", c]).spawn().unwrap());
+        assert!(!ended(&run("true"), Duration::from_secs(5), "test"));
+        let stuck = run("trap '' TERM; exec sleep 60");
+        assert!(ended(&stuck, Duration::from_millis(300), "test"));
+        assert!(stuck.lock().unwrap().try_wait().unwrap().is_some());
+    }
     #[test]
     fn scancodes() {
         // From SDL_scancode.h

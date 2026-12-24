@@ -65,11 +65,13 @@ Needs clang, lld, cargo, curl, python and ImageMagick. Only `setup`, `controller
 
 ## Controllers
 
-Korogame takes every controller for itself and gives games its own ones, one for each player (`app/src/pad.rs`). So **only Korogame ever gets the Xbox button**: not Steam, not a game. It also means that games get nothing while a menu is open. For this the user has to be in the group `input` or may write to `/dev/uinput`.
+Korogame takes every controller for itself and gives games its own ones, one for each player (`app/src/pad.rs`). So **only Korogame ever gets the Xbox button**: not Steam, not a game. It also means that games get nothing while a menu is open. For this the user has to be in the group `input` or may write to `/dev/uinput`. Korogame's controllers call themselves 045e:02a1 (an Xbox 360 controller at its wireless receiver), because xpadneo gives real ones the more common 045e:028e, and emulators are told to use only Korogame's.
 
 The numbers at the bottom right are the players; each lights up while that controller is used. **System > Controllers** changes the order, lets a controller rumble, and has a test that shows every button, stick and trigger. A controller that falls asleep keeps its number.
 
 **System > Bluetooth** finds (when you ask it to), pairs, connects and forgets controllers, and **System > Wi-Fi** does the same with networks, both without a desktop. They talk to BlueZ and NetworkManager, which have to be installed; neither menu ever asks for a password of the system. Wi-Fi passwords are kept only by NetworkManager. Networks that ask for a user name are not supported. Text is written with the controller on a keyboard on the screen.
+
+The Bluetooth menu has a part for each kind of device: controllers, speakers and headphones, keyboards and mice, and the rest. Korogame recognises them by what they say about themselves (device class, appearance, services) and by their name. Other people's phones and televisions only show up after *Search for all devices*. **Add a speaker or headphones** connects the first new one in pairing mode, and the sound moves there.
 
 **Add a controller** waits for the first new controller in pairing mode and does the rest: pairs, connects, starts over once with fresh keys when that fails, and checks that Linux really made a controller of it.
 
@@ -106,6 +108,8 @@ The **Xbox button** opens the console's own Guide, over the paused game or over 
 Without these files there is a simpler menu:
 
 The **Xbox button** (Esc on the keyboard for console games) pauses the game: its last picture stays, dims, and the menu comes over it. *Continue*, or the Xbox button from anywhere, goes back. *Korogame menu* (B) leaves the game paused and shows it first on Home.
+
+**Running games** in the Xbox button's Guide lists every game that is paused or running, with the memory it uses: go to it, close it, or close all of them. A game that does not close in time (12 seconds, or 25 while it keeps your exact spot) is ended by force, so nothing can block the next one.
 
 **Several games can wait.** Starting another one asks whether to leave the paused games in the background or to quit them, and warns when the memory gets tight. Only two games of the same console cannot wait together: their emulator keeps its files for itself.
 

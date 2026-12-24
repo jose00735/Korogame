@@ -68,6 +68,9 @@ namespace
 		QMetaObject::invokeMethod(qApp, std::move(fn), Qt::QueuedConnection);
 	}
 	std::atomic_bool s_quitting = false;
+	bool s_again = false; // the game starts again when it has ended
+	std::string s_game;
+	bool s_failed = false;
 	// RPCS3 compiles the game's program before its first start, which can take minutes.
 	void WatchProgress()
 	{
@@ -90,6 +93,17 @@ namespace
 	{
 		if (!s_quitting.exchange(true))
 			InMainThread([]() { QCoreApplication::quit(); });
+	}
+
+	void Boot()
+	{
+		Emu.SetForceBoot(true);
+		if (const game_boot_result r = Emu.BootGame(s_game); r != game_boot_result::no_errors)
+		{
+			korogame::Text("error", r == game_boot_result::firmware_missing ? "the PlayStation 3 firmware is missing. Import it: PlayStation 3 > Import files" : fmt::format("RPCS3 cannot start this game: %s", r));
+			s_failed = true;
+			Leave();
+		}
 	}
 
 	// Moving covers and music of RPCS3's own menus: Korogame has its own ones.
@@ -155,7 +169,15 @@ namespace
 			c.on_run = [](bool) { korogame::Event("started"); };
 			c.on_pause = []() { korogame::Event("paused"); };
 			c.on_resume = []() { korogame::Event("resumed"); };
-			c.on_stop = []() { korogame::Event("stopped"); Leave(); };
+			c.on_stop = []()
+			{
+				if (!std::exchange(s_again, false))
+				{
+					korogame::Event("stopped");
+					return Leave();
+				}
+				InMainThread([]() { Boot(); }); // after the rest of the end
+			};
 			c.on_ready = []() {};
 			c.on_emulation_stop_no_response = [](std::shared_ptr<atomic_t<bool>> closed, int)
 			{
@@ -239,9 +261,17 @@ namespace
 		else if (c.name == "resume")
 			Emu.Resume();
 		else if (c.name == "reset")
-			Emu.Restart();
-		else if (c.name == "stop" || c.name == "park")
+		{
+			// Restart() waits for the end of the game in this thread, which the end itself needs. So it ends
+			// like at "stop", and starts again as soon as that is done.
+			s_again = true;
 			Emu.GracefulShutdown(false, true);
+		}
+		else if (c.name == "stop" || c.name == "park")
+		{
+			s_again = false;
+			Emu.GracefulShutdown(false, true);
+		}
 		else if (c.name == "save" || c.name == "load")
 			korogame::Text("info", "RPCS3 cannot do that yet: save in the game");
 	}
@@ -301,17 +331,10 @@ int main(int argc, char** argv)
 		MapPads();
 		WatchProgress();
 		korogame::ReadCommands([](korogame::Command c) { InMainThread([c]() { Handle(c); }); }, []() { InMainThread([]() { Emu.GracefulShutdown(false, true); }); });
-		QTimer::singleShot(0, &app, [&]()
-		{
-			Emu.SetForceBoot(true);
-			if (const game_boot_result r = Emu.BootGame(o.game); r != game_boot_result::no_errors)
-			{
-				korogame::Text("error", r == game_boot_result::firmware_missing ? "the PlayStation 3 firmware is missing. Import it: PlayStation 3 > Import files" : fmt::format("RPCS3 cannot start this game: %s", r));
-				result = 1;
-				Leave();
-			}
-		});
+		s_game = o.game;
+		QTimer::singleShot(0, &app, []() { Boot(); });
 		app.exec();
+		result = s_failed;
 	}
 	korogame::Event("exit");
 	logs::listener::sync_all();

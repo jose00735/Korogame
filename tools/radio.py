@@ -16,7 +16,8 @@ NM = "org.freedesktop.NetworkManager"; ROOT = "/org/freedesktop/NetworkManager"
 lost = os.environ.get("KG_NO_ADAPTER", "")
 objects["/org/bluez"] = {"org.bluez.AgentManager1": {}}
 objects[ADAPTER] = {"org.bluez.Adapter1": {"Powered": V("b", True), "Discovering": V("b", False)}}
-def device(name, icon, rssi): return {"org.bluez.Device1": {"Name": V("s", name), "Alias": V("s", name), "Icon": V("s", icon), "Paired": V("b", False), "Connected": V("b", False), "Trusted": V("b", False), "RSSI": V("n", rssi)}}
+def device(name, icon, rssi, kind=0): return {"org.bluez.Device1": {"Class": V("u", kind), "Name": V("s", name), "Alias": V("s", name), "Icon": V("s", icon), "Paired": V("b", False), "Connected": V("b", False), "Trusted": V("b", False), "RSSI": V("n", rssi)}}
+OTHERS = [("Work Keyboard", "input-keyboard", -60, 0x2540), ("Her Phone", "phone", -45, 0x5a020c), ("[TV] Neighbour", "", -80, 0x08043c)]
 agent = []; tries = {}
 def ap(name, power, rsn, flags=1): return {NM + ".AccessPoint": {"Ssid": V("ay", name.encode()), "Strength": V("y", power), "Flags": V("u", flags), "WpaFlags": V("u", 0), "RsnFlags": V("u", rsn)}}
 objects[ROOT] = {NM: {"WirelessEnabled": V("b", True)}}
@@ -45,7 +46,7 @@ def call(c, sender, path, iface, method, args, inv):
         later(4000, found_again); return ok("(o)", ("/job/1",))
     if method == "RegisterAgent": agent[:] = [sender, a[0]]; return ok()
     if method == "StartDiscovery":
-        def found(): objects.setdefault(PAD, device("Xbox Wireless Controller", "input-gaming", -50)); objects.setdefault(BOX, device("Loud Speaker", "audio-card", -40))
+        def found(): objects.setdefault(PAD, device("Xbox Wireless Controller", "input-gaming", -50, 0x508)); [objects.setdefault(f"{ADAPTER}/dev_C{i}", device(*d)) for i, d in enumerate(OTHERS)]; objects.setdefault(BOX, device("Loud Speaker", "audio-card", -40, 0x240414))
         later(1000, found); return ok()
     if method == "RemoveDevice": objects.pop(a[0]); return ok()
     if method == "Pair":
@@ -59,7 +60,7 @@ def call(c, sender, path, iface, method, args, inv):
         tries[path] = tries.get(path, 0) + 1
         if tries[path] == 1: return error(inv, "org.bluez.Error.Failed", "br-connection-create-socket") # often the first time
         objects[path]["org.bluez.Device1"]["Connected"] = V("b", True); return ok()
-    if method == "Disconnect" and path == PAD: objects[path]["org.bluez.Device1"]["Connected"] = V("b", False); return ok()
+    if method == "Disconnect" and path.startswith(ADAPTER): objects[path]["org.bluez.Device1"]["Connected"] = V("b", False); return ok()
     if method == "Disconnect": state(30); objects["/dev/1"][NM + ".Device.Wireless"]["ActiveAccessPoint"] = V("o", "/"); return ok()
     if method == "GetDevices": return ok("(ao)", (["/dev/1"],))
     if method == "GetAllAccessPoints": return ok("(ao)", (["/ap/1", "/ap/2", "/ap/3"],))
@@ -96,6 +97,6 @@ def types(s):
     return out
 info = {i.name: i for i in Gio.DBusNodeInfo.new_for_xml("<node>" + "".join(node(*x) for x in M.items()) + "</node>").interfaces}
 # Every path answers every interface: enough here, and new devices need no registration.
-for p in ["/", "/org/freedesktop/systemd1", "/org/bluez", ADAPTER, PAD, BOX, ROOT, "/dev/1", "/ap/1", "/ap/2", "/ap/3", ROOT + "/Settings"] + ["/set/%d" % n for n in range(1, 9)]: [bus.register_object(p, i, call, None, None) for i in info.values()]
+for p in ["/", "/org/freedesktop/systemd1", "/org/bluez", ADAPTER, PAD, BOX, *[f"{ADAPTER}/dev_C{i}" for i in range(3)], ROOT, "/dev/1", "/ap/1", "/ap/2", "/ap/3", ROOT + "/Settings"] + ["/set/%d" % n for n in range(1, 9)]: [bus.register_object(p, i, call, None, None) for i in info.values()]
 for name in ("org.bluez", "org.freedesktop.systemd1", NM): Gio.bus_own_name_on_connection(bus, name, 0, None, lambda *a: sys.exit("name lost"))
 say("ready"); GLib.MainLoop().run()

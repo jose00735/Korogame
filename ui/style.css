@@ -139,6 +139,8 @@ body.dim :is(#sheet,#skins,#cores):not([hidden]) ~ footer { color:inherit }
 #sheet-note { min-height:2.7em; font-weight:600; overflow-wrap:anywhere }
 #sheet-rows { flex:1; min-width:0; overflow:hidden auto; background:#ffffff80 }
 .line { display:flex; align-items:center; gap:1.5em; width:100%; min-height:5.4vh; padding:.35em 1.1em; border-radius:0; border-bottom:1px solid #0002 }
+#sheet-rows .head { margin:0; padding:1.1em 1.1em .35em; font-size:.95em; font-weight:600; opacity:.7; border-bottom:.2vh solid var(--accent) }
+#sheet-rows .head:first-child { padding-top:.6em }
 .line b { margin-left:auto; font-weight:400; opacity:.75; text-align:right; overflow-wrap:anywhere }
 .line input { flex:1; font:inherit; padding:.2em .5em; border:.2vh solid #fff; background:#fff; color:#111 }
 .line.dir span::after { content:" /"; opacity:.5 }

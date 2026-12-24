@@ -408,6 +408,13 @@ cmd_duckstation() {
 
 # cpp-httplib before 0.38 does not know that OpenSSL 4 protects these names.
 eden_patch() { sed -i 's/^    X509_NAME \*name = X509_get_subject_name/    const X509_NAME *name = X509_get_subject_name/' "$1"/.cache/cpm/httplib/*/httplib.h; }
+# While a game is paused, or without a working sound output, nobody takes its sound: then Eden waits for ever and
+# cannot be closed any more. So these waits get an end.
+eden_sound() {
+    sed -i -e 's/^\( *\)queue\.EmplaceWait(buffer);/\1if (!queue.TryEmplace(buffer)) std::this_thread::sleep_for(std::chrono::milliseconds(5));/' \
+        -e 's/release_cv\.wait(lk, stop_token, can_continue);/release_cv.wait_for(lk, stop_token, std::chrono::milliseconds(100), can_continue);/' \
+        -e '0,/^#include </s//#include <thread>\n#include </' "$1/src/audio_core/sink/sink_stream.cpp"
+}
 cmd_eden() {
     local ver s; ver="$(newest $EDEN_GIT)"; begin "$@"
     s="$FS/src/eden-$ver"
@@ -415,6 +422,7 @@ cmd_eden() {
     src $EDEN_GIT "$ver" "eden-$ver"
     say "Compiling Eden $ver"
     frontend "$s" eden
+    eden_sound "$s"
     echo 'add_subdirectory(korogame)' >>"$s/CMakeLists.txt"
     CONFIGURED=eden_patch compile "$s" "eden-$ver" eden-korogame -DENABLE_QT=OFF -DYUZU_CMD=OFF -DYUZU_ROOM=OFF -DYUZU_ROOM_STANDALONE=OFF -DBUILD_TESTING=OFF -DYUZU_TESTS=OFF \
         -DENABLE_UPDATE_CHECKER=OFF -DENABLE_WEB_SERVICE=OFF -DYUZU_BUILD_PRESET=native

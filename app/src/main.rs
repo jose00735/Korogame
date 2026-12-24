@@ -347,10 +347,11 @@ impl ApplicationHandler<Event> for App {
             Event::Build(v) => s.script(format!("korogameBuild({v})")),
             // Event::Ended follows
             Event::Game(c, id) if c == "stop" || c == "park" => {
-                if s.game.borrow().as_ref().is_some_and(|g| g.id == id) {
-                    s.command(&c);
-                } else if let Some((g, _)) = s.parked.borrow_mut().iter_mut().find(|(g, _)| g.id == id) {
-                    g.send(&c);
+                let mut front = s.game.borrow_mut();
+                let mut parked = s.parked.borrow_mut();
+                match front.as_mut().filter(|g| g.id == id).or(parked.iter_mut().map(|p| &mut p.0).find(|g| g.id == id)) {
+                    Some(g) => g.end(&c),
+                    None => s.script(format!("korogameSession({})", serde_json::json!(id))), // it ended meanwhile
                 }
             }
             Event::Game(c, id) => {

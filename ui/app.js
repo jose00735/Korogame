@@ -145,7 +145,7 @@ function openDisc(g) {
   const p = paused(g), running = p && g.platform !== "pc", music = ui.music ? [["Music", showPlayer]] : [];
   const items = p && !running ? [["Continue", () => goOn(g)], ["Korogame menu", closeDisc], ...music, ["Quit game", () => quit(g)], ["Proton settings", () => act("settings", g)]]
     : running ? [["Continue", () => goOn(g)], ["Korogame menu", closeDisc], ...music, ...(about_(g.platform).states ? [["Save here", () => game("save", g)], ["Load last save", () => game("load", g)]] : []),
-    ["Controllers", () => openSheet("pads")], ...(g.platform === "switch" ? [] : [["Restart", () => game("reset", g)]]), ["Quit game", async () => { await api("forget-spot", { id: g.id }).catch(() => {}); game("stop", g); }]] : [["Play", () => play(g)], [g.platform === "pc" ? "Proton settings" : `${about_(g.platform).engine} settings`, () => act("settings", g)],
+    ["Controllers", () => openSheet("pads")], ...(g.platform === "switch" ? [] : [["Restart", () => game("reset", g)]]), ["Quit game", () => quit(g, true)]] : [["Play", () => play(g)], [g.platform === "pc" ? "Proton settings" : `${about_(g.platform).engine} settings`, () => act("settings", g)],
     [g.platform === "pc" ? "Game environment" : g.platform === "ps2" ? "Save states and memory cards" : "Saved games and files", () => act("data", g)], ["Change cover", () => act("cover", g)]];
   actions(items);
   document.body.classList.add("menu");
@@ -259,6 +259,7 @@ async function openGuide(g, tab) {
       mode: () => tune("shuffle", { text: music?.shuffle ? "0" : "1" }), list: () => away(() => openSheet(music?.song ? "music-queue" : "music")),
       volume: d => tune("volume", { number: Math.min(1, Math.max(.001, (music?.volume ?? .8) + d)) }) } }, tab);
   if (ui.music) tune("state").catch(() => {});
+  api("games-running").then(r => { if (guiding === mine && r.length !== waits.length) { mine.running = r.length; if (guideIn()) xbox.fill(); } }).catch(() => {});
 }
 // Something of Korogame opens in front of the Guide, which is there again afterwards.
 async function away(open) {
@@ -299,16 +300,16 @@ function guideTabs() {
   const console_ = g && g.platform !== "pc", keeps = console_ && about_(g.platform).states;
   // These go back to the game.
   const does = what => () => leaveGuide_(async () => { await api("game", { do: what, id: g.id }).catch(e => say(e.message)); waits = waits.filter(w => w.id !== g.id); });
-  const others = waits.map(w => games.find(x => x.id === w.id)).filter(x => x && x !== g);
+  const running = Math.max(waits.length, guiding.running || 0), runs = { ...sheetRow("Running games", "running"), count: String(running) };
   const latest = every.length ? [...games].filter(x => played(x) < 1e6 && !waits.some(w => w.id === x.id)).sort((a, b) => played(a) - played(b)) : [];
   const open_ = x => row(x.title, () => leaveGuide(() => openDisc(x)), { own: true });
   return [
     [row("My games", () => leaveGuide(() => { if (open) closeDisc(); library("all", "name"); }), { count: String(games.length) }), row("Last played", () => leaveGuide(() => { if (open) closeDisc(); library("all", "last played"); })),
       ...(g ? [sheetRow("Game settings", "settings", g.id)] : []), sheetRow("Add a game", "add"), sheetRow("Save games", "saves"), row("Cores", () => away(showCores))],
     p ? [row(`Continue ${g.title}`, () => guiding.over ? leaveGuide(goOn) : leaveGuide(() => goOn(g))), ...(keeps ? [row("Save here", does("save")), row("Load last save", does("load"))] : []),
-      ...(console_ && g.platform !== "switch" ? [row("Restart", does("reset"))] : []), row("Quit game", () => leaveGuide(async () => { openDisc(g); if (!console_) return quit(g); actions([]); $("#status").words = "Closing the game"; await api("forget-spot", { id: g.id }).catch(() => {}); game("stop", g); })),
-      row("Korogame Home", korogameHome), ...others.slice(0, 1).map(open_)].slice(0, 7)
-      : [row("Korogame Home", korogameHome), row("Open tray", () => leaveGuide(() => { if (open) closeDisc(); library("all", "name"); })), ...latest.slice(0, 5).map(open_)],
+      ...(console_ && g.platform !== "switch" ? [row("Restart", does("reset"))] : []), row("Quit game", () => leaveGuide(() => { openDisc(g); quit(g, console_); })),
+      runs, row("Korogame Home", korogameHome)]
+      : [row("Korogame Home", korogameHome), ...(running ? [runs] : []), row("Open tray", () => leaveGuide(() => { if (open) closeDisc(); library("all", "name"); })), ...latest.slice(0, running ? 4 : 5).map(open_)],
     ui.music ? [row("Music player", () => away(showPlayer)), sheetRow("Your music", "music"), sheetRow("What comes next", "music-queue"), sheetRow("Played from YouTube", "music-recent")]
       : [row("Music player", () => say("The music player is missing. Build Korogame again to get it"))],
     [sheetRow("Controllers", "pads"), sheetRow("Bluetooth", "bluetooth"), sheetRow("Wi-Fi", "wifi"), sheetRow("Sounds", "sounds"), row("Skins", () => away(showSkins)), sheetRow("Settings", "general"),
@@ -352,24 +353,44 @@ function guide() {
   else if (ui.music) showPlayer();
 }
 let quitting = "";
-// Ends a game. Most consoles keep the exact spot on the disk.
-async function end(g) {
-  $("#status").words = g.platform !== "pc" && about_(g.platform).states ? `Keeping your spot in ${g.title}` : "Closing the game";
+const closing = {};
+// Ends a game. Most consoles keep the exact spot on the disk, unless `forget`. The program forces what does not end in time.
+const end = (g, forget) => closing[g.id] ||= end_(g, forget).finally(() => { delete closing[g.id]; });
+async function end_(g, forget) {
+  const keeps = g.platform !== "pc" && about_(g.platform).states && !forget;
+  say(keeps ? `Keeping your spot in ${g.title}` : "Closing the game");
+  const slow = setTimeout(() => say("It does not answer. Korogame ends it by force in a moment"), 6000);
   if (g.platform === "pc") {
     quitting = g.id;
     await api("stop", { id: g.id }).catch(e => say(e.message));
-    waits = waits.filter(p => p.id !== g.id);
   } else {
+    if (forget) await api("forget-spot", { id: g.id }).catch(() => {});
     const ended = new Promise(ok => { gone[g.id] = ok; });
-    await game(about_(g.platform).states ? "park" : "stop", g);
+    await game(keeps ? "park" : "stop", g);
     await ended;
   }
+  clearTimeout(slow);
+  waits = waits.filter(p => p.id !== g.id);
+  if (last?.id === g.id) last = null;
+  if (guiding?.g === g) { guiding.g = null; guiding.over = false; showStill(null); } // nothing is behind the Guide any more
 }
-async function quit(g) {
+async function quit(g, forget) {
   actions([]);
-  await end(g);
+  await end(g, forget);
   drawHome();
-  if (open === g) openDisc(g);
+  if (open === g) g.platform === "pc" ? openDisc(g) : closeDisc();
+}
+// The menu with all games that run or are paused.
+const gameOf = id => games.find(g => g.id === id) || every.find(g => g.id === id);
+async function runningRow(key) {
+  const g = gameOf(key.replace(/^(go|end):/, ""));
+  if (key.startsWith("go:")) return g && leaveSheet(() => { openDisc(g); goOn(g); });
+  const s = sheet;
+  for (const x of key === "end-all" ? (await api("games-running")).map(r => gameOf(r.id)) : [g]) if (x) await end(x);
+  drawHome();
+  if (sheet !== s) return;
+  await refresh();
+  say("");
 }
 let failure = "", waiting = false; // for the first picture of a console game
 // The emulator compiles shaders or the game's program before the first picture.
@@ -424,7 +445,14 @@ async function windowsSaves(g, start) {
 let progressTimer = 0;
 async function play(g, { sure, spot, beside } = {}) {
   if (busy || waiting) return;
-  const others = waits.filter(p => p.id !== g.id), all = others.map(p => games.find(x => x.id === p.id)).filter(Boolean);
+  let now = waits;
+  if (!beside) { // also those that run without being paused
+    busy = true;
+    now = await api("games-running").catch(() => waits);
+    busy = false;
+    if (open !== g) return;
+  }
+  const others = now.filter(p => p.id !== g.id), all = others.map(p => gameOf(p.id)).filter(Boolean), awake = x => now.some(r => r.id === x.id && r.paused === false);
   // Two games of one console cannot run at once: their emulator keeps its files for itself.
   const same = g.platform !== "pc" && all.find(x => x.platform === g.platform);
   const loses = list => list.filter(x => x.platform === "pc" || !about_(x.platform).states);
@@ -437,9 +465,10 @@ async function play(g, { sure, spot, beside } = {}) {
   if (rest.length && !beside) {
     const { text } = await api("room").catch(() => ({})), lost = loses(rest), one = rest.length === 1;
     if (open !== g) return;
-    $("#status").words = [`${rest.map(x => x.title).join(", ")}: paused`, text && `${text}: this game may run badly`, lost.length && `What you did not save in ${lost.map(x => x.title).join(", ")} is lost when you quit`].filter(Boolean).join(". ");
+    $("#status").words = [...[["paused", rest.filter(x => !awake(x))], ["still running", rest.filter(awake)]].filter(l => l[1].length).map(([word, l]) => `${l.map(x => x.title).join(", ")}: ${word}`), text && `${text}: this game may run badly`, lost.length && `What you did not save in ${lost.map(x => x.title).join(", ")} is lost when you quit`].filter(Boolean).join(". ");
     return actions([[one ? "Leave it in the background and play this" : "Leave them in the background and play this", () => play(g, { sure, spot, beside: true })],
       [one ? "Quit it and play this" : "Quit them all and play this", async () => { actions([]); for (const x of rest) await end(x); if (open === g) play(g, { sure, spot, beside: true }); }],
+      ...(one ? [] : [["Choose which ones to close", () => openSheet("running")]]),
       ...rest.slice(0, 3).map(x => [`Back to ${x.title}`, () => openDisc(x)]), ["Back", () => openDisc(g)]]);
   }
   const missing = g.works ? [] : (g.needs || []).filter(n => !(g.steam && n === "steam" || g.ubisoft && n === "ubisoft")).map(n => LAUNCHERS[n]).filter(Boolean);
@@ -907,7 +936,7 @@ setInterval(async () => {
   if (!s || !s.data.live || s.edit || s.ask !== undefined || s.browse || s.working || testing || document.body.classList.contains("asleep")) return;
   const now = await api("sheet", sheetArgs()).catch(() => null);
   if (!now || sheet !== s || s.edit || s.ask !== undefined || s.working || JSON.stringify(now) === JSON.stringify(s.data)) return;
-  const row = s.data.rows[s.at], i = now.rows.findIndex(r => r.key === row?.key && r.label === row?.label), top = $("#sheet-rows").scrollTop;
+  const row = s.data.rows[s.at], of = r => r?.key?.replace(/^(on|off|pair):/, ""), i = now.rows.findIndex(r => r.key && of(r) === of(row)), top = $("#sheet-rows").scrollTop;
   const same = JSON.stringify(s.data.lines) === JSON.stringify(now.lines);
   s.data = now;
   if (i >= 0) s.at = i;
@@ -921,9 +950,11 @@ function closeSheet() {
   if (sheet.edit || sheet.ask !== undefined) { sheet.edit = false; sheet.ask = undefined; return drawSheet(); }
   if (sheet.browse) { sheet.browse = null; sheet.at = sheet.from; return drawSheet(); }
   if (sheet.over) { sheet = sheet.over; return refresh(); }
+  const running = sheet.name === "running";
   sheet = null;
   $("#sheet").hidden = true;
   if (!open && !playing) document.body.classList.remove("menu");
+  if (running && open) openDisc(open); // its questions may be answered by now
   hints();
 }
 function leaveSheet(then) { sheet = null; $("#sheet").hidden = true; then(); }
@@ -956,7 +987,9 @@ function drawSheet() {
   if (s.data.log) { log.textContent = s.data.log.join("\n"); log.scrollTop = log.scrollHeight; }
   $("#sheet-rows").hidden = !log.hidden;
   $("#sheet-rows").classList.toggle("covers", !s.browse && s.name === "covers");
+  if (rows[s.at]?.kind === "head") s.at++;
   $("#sheet-rows").replaceChildren(...rows.map((r, i) => {
+    if (r.kind === "head") return el("h3", "head", r.label, r.own);
     const b = el("button", `line ${r.kind}`);
     if (r.kind === "cover") {
       const p = el("img");
@@ -986,7 +1019,10 @@ function drawSheet() {
 function markSheet(scroll = true) {
   [...$("#sheet-rows").children].forEach((b, i) => {
     b.classList.toggle("on", i === sheet.at);
-    if (i === sheet.at && scroll) b.scrollIntoView({ block: "nearest" });
+    if (i === sheet.at && scroll) {
+      if (sheetRows()[i - 1]?.kind === "head") b.previousSibling.scrollIntoView({ block: "nearest" });
+      b.scrollIntoView({ block: "nearest" });
+    }
   });
   const row = sheetRows()[sheet.at];
   $("#sheet-help")[row?.own ? "textContent" : "words"] = row?.help || "";
@@ -998,6 +1034,7 @@ async function change(key, value) {
   try { await change_(key, value); } finally { s.working = false; }
 }
 async function change_(key, value) {
+  if (sheet.name === "running") return runningRow(key);
   say(key === "repair" ? "Waking the Bluetooth adapter up. This takes up to half a minute" : /^(pair|on|join|hidden):/.test(key) ? "Connecting. This can take a moment" : key === "search" ? "Searching" : key === "found" ? "Fetching the cover" : "Working");
   try {
     const r = await api("set", sheetArgs({ key, value }));
@@ -1066,7 +1103,7 @@ function runRow(d) {
   } else if (r.confirm && sheet.ask !== sheet.at) { sheet.ask = sheet.at; drawSheet(); }
   else { sheet.ask = undefined; change(r.key, r.value ?? "").then(() => r.player && !failedChange && leaveSheet(showPlayer)); }
 }
-const page = d => { const log = $("#sheet-log"); if (!log.hidden) log.scrollTop += d * innerHeight / 12; else { sheet.at += d; sheet.ask = undefined; const n = sheetRows().length; sheet.at = Math.min(Math.max(sheet.at, 0), n - 1); markSheet(); } };
+const page = d => { const log = $("#sheet-log"); if (!log.hidden) log.scrollTop += d * innerHeight / 12; else { sheet.at += d; sheet.ask = undefined; const rows = sheetRows(), free = i => rows[i] && rows[i].kind !== "head"; sheet.at = Math.min(Math.max(sheet.at, 0), rows.length - 1); const by = Math.sign(d) || 1; while (rows[sheet.at] && !free(sheet.at)) sheet.at += by; if (!free(sheet.at)) sheet.at = rows.findIndex((r, i) => free(i)); markSheet(); } };
 // Covers stand in rows; the name to search for is above them.
 const across = () => $("#sheet-rows").classList.contains("covers") ? getComputedStyle($("#sheet-rows")).gridTemplateColumns.split(" ").length : 0;
 function gridMove(x, y) {

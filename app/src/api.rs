@@ -37,6 +37,14 @@ pub struct Api {
     next: Cell<u64>,
 }
 
+/// A console game that has its emulator.
+#[derive(Clone)]
+struct Running {
+    id: String,
+    title: String,
+    platform: Platform,
+    pid: u32,
+}
 /// What the answering threads need.
 struct Shared {
     store: Store,
@@ -50,7 +58,7 @@ struct Shared {
     /// A console game is starting.
     starting: AtomicBool,
     /// Console games that run or wait: at most one of each platform, because their emulators share files.
-    consoles: Mutex<Vec<(String, Platform)>>,
+    consoles: Mutex<Vec<Running>>,
     /// Windows games that run now, newest last.
     pc: Mutex<Vec<Game>>,
     /// Those behind the menu, and whether they are frozen.
@@ -140,11 +148,11 @@ impl Api {
         });
     }
     pub fn console_started(&self, g: &Session) {
-        self.shared.consoles.lock().unwrap().push((g.id.clone(), g.platform));
+        self.shared.consoles.lock().unwrap().push(Running { id: g.id.clone(), title: g.title.clone(), platform: g.platform, pid: g.pid });
         self.shared.starting.store(false, Ordering::Relaxed);
     }
     pub fn console_ended(&self, id: &str) {
-        self.shared.consoles.lock().unwrap().retain(|c| c.0 != id);
+        self.shared.consoles.lock().unwrap().retain(|c| c.id != id);
     }
 
     pub fn handle(&self, load: WebResourceLoad) {
@@ -252,11 +260,44 @@ fn send(load: WebResourceLoad, reply: Reply) {
     out.finish();
 }
 
+/// Every game that has a program now, paused or not.
+fn running_games(s: &Shared) -> Vec<Value> {
+    let held = s.held.lock().unwrap().clone();
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+    let name = |id: &str, title: &str| s.store.meta(id).title.unwrap_or_else(|| title.to_string());
+    let consoles = s.consoles.lock().unwrap().clone();
+    let pc = s.pc.lock().unwrap().clone();
+    consoles.iter().map(|c| json!({ "id": c.id, "title": name(&c.id, &c.title), "platform": c.platform, "paused": true, "memory": gb(run::memory([c.pid as i32])) }))
+        .chain(pc.iter().map(|g| json!({ "id": g.id, "title": name(&g.id, &g.title), "platform": g.platform, "paused": held.iter().any(|h| h.0.id == g.id && h.1), "memory": gb(run::memory(run::numbers(&s.store, &g.id))) })))
+        .collect()
+}
+/// The menu that shows them. ui/app.js does what its rows say.
+fn running_sheet(s: &Shared) -> Value {
+    let list = running_games(s);
+    let mut rows = vec![];
+    for g in &list {
+        let (id, title, platform) = (g["id"].as_str().unwrap_or(""), g["title"].as_str().unwrap_or(""), Platform::from_key(g["platform"].as_str().unwrap_or("")));
+        let state = format!("{}, {} of memory", if g["paused"] == true { "Paused" } else { "Running" }, g["memory"].as_str().unwrap_or(""));
+        let keeps = platform.and_then(console::of).is_some_and(|c| c.states);
+        rows.push(sheet::heading(title, true));
+        let mut go = sheet::action(&format!("go:{id}"), "Go to this game", &state);
+        go["shown"] = json!(state);
+        rows.push(go);
+        rows.push(sheet::careful(&format!("end:{id}"), "Close this game", if keeps { "Your exact spot is kept for the next time" } else { "What you did not save in the game is lost" }));
+    }
+    if list.len() > 1 {
+        rows.push(sheet::heading("All of them", false));
+        rows.push(sheet::careful("end-all", "Close all games", "What you did not save in the games is lost"));
+    }
+    let lines = if list.is_empty() { vec!["No game is running".to_string()] } else { std::iter::once("Close the ones you do not need: they take memory even while they are paused".to_string()).chain(run::room()).collect() };
+    json!({ "title": "Running games", "lines": lines, "rows": rows, "live": true })
+}
+
 fn play_console(s: &Shared, g: &Game, spot: bool) -> io::Result<Value> {
     if s.formats.list.is_empty() {
         return Err(io::Error::other("this graphics driver cannot share pictures between programs"));
     }
-    if s.consoles.lock().unwrap().iter().any(|c| c.1 == g.platform) {
+    if s.consoles.lock().unwrap().iter().any(|c| c.platform == g.platform) {
         return Err(io::Error::other("another game of this console is still running"));
     }
     if s.starting.swap(true, Ordering::Relaxed) {
@@ -358,6 +399,8 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
             }
         },
         "api/running" => game().map(|g| json!(g.platform == Platform::Pc && run::running(store, &g.id))),
+        "api/games-running" => Ok(json!(running_games(s))),
+        "api/sheet" if arg("sheet") == "running" => Ok(running_sheet(s)),
         "api/drawn" => {
             *s.drawn.0.lock().unwrap() = arg("n").parse().unwrap_or(0);
             s.drawn.1.notify_all();
@@ -439,7 +482,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
             // Emulators write their settings when they end, over anything changed meanwhile.
             let console = Platform::from_key(arg("sheet").trim_start_matches("import-")).or_else(|| game().ok().map(|g| g.platform).filter(|_| !arg("sheet").starts_with("cover")));
             let running = s.consoles.lock().unwrap().clone();
-            if running.iter().any(|c| Some(c.1) == console || ["saves", "saves-in"].contains(&arg("sheet"))) {
+            if running.iter().any(|c| Some(c.platform) == console || ["saves", "saves-in"].contains(&arg("sheet"))) {
                 Err(io::Error::other("quit the running game first"))
             } else {
                 sheet::set(store, arg("sheet"), game().ok().as_ref(), arg("key"), arg("value"))

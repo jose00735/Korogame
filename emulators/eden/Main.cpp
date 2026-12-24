@@ -329,7 +329,11 @@ int main(int argc, char** argv) {
         }
     }
     system.DetachDebugger();
-    system.Pause();
+    if (paused) {
+        // While it is paused the sound that was calculated ahead piles up, and closing waits for it to be played.
+        system.Run();
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
     system.ShutdownMainProcess();
     detached_tasks.WaitForAllTasks();
     korogame::Event("exit");

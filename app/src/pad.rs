@@ -224,7 +224,8 @@ fn effect(strong: u16, weak: u16, ms: u16) -> [u8; EFFECT] {
 
 impl Virtual {
     fn new(player: usize) -> Option<Virtual> {
-        let v = Self::named(&format!("Korogame player {}", player + 1), &format!("{OURS}{}", player + 1), 0x045e, 0x028e);
+        let (maker, product) = korogame_core::pads::OURS;
+        let v = Self::named(&format!("Korogame player {}", player + 1), &format!("{OURS}{}", player + 1), maker, product);
         korogame_core::pads::VIRTUAL.fetch_or(v.is_some(), Ordering::Relaxed);
         v
     }
@@ -248,7 +249,8 @@ impl Virtual {
             unsafe { ioctl(&file, ioc(1, b'U', 4, 28), setup.as_mut_ptr()) };
         }
         let mut setup = [0u8; 92]; // struct uinput_setup: bus, maker, product, version, name, effects
-        for (i, v) in [3u16, maker, product, 0x0110].iter().enumerate() {
+        // SDL's lists of controllers have several layouts for 02a1. This version is the one whose directions are a hat.
+        for (i, v) in [3u16, maker, product, 0x0107].iter().enumerate() {
             setup[i * 2..i * 2 + 2].copy_from_slice(&v.to_ne_bytes());
         }
         setup[8..8 + name.len()].copy_from_slice(name.as_bytes());
