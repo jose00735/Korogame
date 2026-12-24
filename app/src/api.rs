@@ -1,5 +1,5 @@
 //! Answers the interface: its own files, covers, the library and starting games.
-use crate::{Event, HOME, bluetooth::Bluetooth, desktop, pad::Pads, skins, sound, wifi::Wifi, builder::Builder, display::Formats, session::Session};
+use crate::{Event, HOME, bluetooth::Bluetooth, desktop, music::{self, Music}, pad::Pads, skins, sound, wifi::Wifi, builder::Builder, display::Formats, session::Session};
 use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE};
 use korogame_core::{Game, Platform, console, online, run, saves, sheet, steam, store::Store, ubisoft};
 use serde_json::{Value, json};
@@ -46,14 +46,17 @@ struct Shared {
     proxy: EventLoopProxy<Event>,
     formats: Formats,
     size: Mutex<(u32, u32)>,
-    /// A console game is running or starting.
-    busy: AtomicBool,
+    music: Music,
+    /// A console game is starting.
+    starting: AtomicBool,
+    /// Console games that run or wait: at most one of each platform, because their emulators share files.
+    consoles: Mutex<Vec<(String, Platform)>>,
     /// Windows games that run now, newest last.
     pc: Mutex<Vec<Game>>,
-    /// The one behind the menu, and whether it is frozen.
-    held: Mutex<Option<(Game, bool)>>,
-    /// The last picture of a game, shown behind the menu; its number, and the number the interface shows.
-    still: Mutex<(u32, Vec<u8>)>,
+    /// Those behind the menu, and whether they are frozen.
+    held: Mutex<Vec<(Game, bool)>>,
+    /// The last pictures of paused games, shown behind the menu, with their numbers; and how many there were.
+    still: Mutex<(u32, Vec<(u32, Vec<u8>)>)>,
     drawn: (Mutex<u32>, Condvar),
     /// What a start is waiting for, in words.
     progress: Mutex<String>,
@@ -63,8 +66,9 @@ struct Shared {
 
 impl Api {
     pub fn new(proxy: EventLoopProxy<Event>, formats: Formats, pads: Pads) -> io::Result<Api> {
-        let shared = Shared { store: Store::open()?, pads: pads.clone(), bluetooth: Default::default(), wifi: Default::default(), proxy, formats, size: Mutex::default(), busy: AtomicBool::new(false), pc: Mutex::default(), held: Mutex::default(), still: Mutex::default(), drawn: Default::default(), progress: Mutex::default(), builder: Builder::default(), sounds: Default::default() };
+        let shared = Shared { store: Store::open()?, pads: pads.clone(), bluetooth: Default::default(), wifi: Default::default(), proxy, formats, size: Mutex::default(), starting: AtomicBool::new(false), consoles: Mutex::default(), music: Music::default(), pc: Mutex::default(), held: Mutex::default(), still: Mutex::default(), drawn: Default::default(), progress: Mutex::default(), builder: Builder::default(), sounds: Default::default() };
         run::thaw_all(&shared.store);
+        shared.bluetooth.watch();
         if shared.store.ui().steam && steam::installed() && !steam::status().running {
             let _ = steam::open(true).inspect_err(|e| eprintln!("Steam: {e}"));
         }
@@ -83,22 +87,24 @@ impl Api {
     }
     pub fn pc_ended(&self, id: &str) {
         self.shared.pc.lock().unwrap().retain(|g| g.id != id);
-        self.shared.held.lock().unwrap().take_if(|h| h.0.id == id);
+        self.shared.held.lock().unwrap().retain(|h| h.0.id != id);
     }
     /// The Xbox button in a Windows game: Korogame comes to the front and the game stops.
     pub fn standby(&self) {
         let s = self.shared.clone();
         std::thread::spawn(move || {
-            let Some(game) = s.pc.lock().unwrap().last().cloned() else { return };
-            {
+            let pc = s.pc.lock().unwrap().clone();
+            // The newest that is not paused already.
+            let game = {
                 let mut held = s.held.lock().unwrap();
-                if held.is_some() {
-                    drop(held);
-                    let _ = desktop::front_korogame().inspect_err(|e| eprintln!("window: {e}"));
-                    return;
-                }
-                *held = Some((game.clone(), false));
-            }
+                let game = pc.into_iter().rev().find(|g| !held.iter().any(|h| h.0.id == g.id));
+                held.extend(game.iter().map(|g| (g.clone(), false)));
+                game
+            };
+            let Some(game) = game else {
+                let _ = desktop::front_korogame().inspect_err(|e| eprintln!("window: {e}"));
+                return;
+            };
             let picture = desktop::picture().inspect_err(|e| eprintln!("picture of the game: {e}")).unwrap_or_default();
             let n = s.keep(picture);
             let meta = s.store.meta(&game.id);
@@ -112,7 +118,7 @@ impl Api {
             if pause {
                 // Ended or continued meanwhile: nothing to stop.
                 let mut held = s.held.lock().unwrap();
-                if let Some(h) = held.as_mut().filter(|h| h.0.id == game.id) {
+                if let Some(h) = held.iter_mut().find(|h| h.0.id == game.id) {
                     match run::freeze(&s.store, &game.id, true) {
                         Ok(()) => h.1 = true,
                         Err(e) => eprintln!("pausing {}: {e}", game.id),
@@ -133,8 +139,12 @@ impl Api {
             let _ = s.proxy.send_event(Event::Menu);
         });
     }
-    pub fn set_busy(&self, busy: bool) {
-        self.shared.busy.store(busy, Ordering::Relaxed);
+    pub fn console_started(&self, g: &Session) {
+        self.shared.consoles.lock().unwrap().push((g.id.clone(), g.platform));
+        self.shared.starting.store(false, Ordering::Relaxed);
+    }
+    pub fn console_ended(&self, id: &str) {
+        self.shared.consoles.lock().unwrap().retain(|c| c.0 != id);
     }
 
     pub fn handle(&self, load: WebResourceLoad) {
@@ -151,6 +161,7 @@ impl Api {
             "" => Some(("text/html; charset=utf-8", include_str!("../../ui/index.html"))),
             "style.css" => Some(("text/css; charset=utf-8", include_str!("../../ui/style.css"))),
             "app.js" => Some(("text/javascript; charset=utf-8", include_str!("../../ui/app.js"))),
+            "es.js" => Some(("text/javascript; charset=utf-8", include_str!("../../ui/es.js"))),
             _ => None,
         };
         let font: Option<&'static [u8]> = match path.as_str() {
@@ -183,11 +194,38 @@ impl Api {
     }
 }
 
+fn general() -> Value {
+    let mut rows = vec![
+        sheet::open("sounds", "Sounds", "Volume of the menu sounds, and back to the usual ones"), sheet::open("language", "Language", ""),
+        sheet::open("platforms", "Platforms", "Choose what is shown"), sheet::open("steam", "Steam", "For games that need it"),
+    ];
+    if !alone() {
+        rows.push(sheet::action("window", "Window or full screen", "Also with F11"));
+    }
+    json!({ "title": "Settings", "lines": [], "rows": rows })
+}
+
+/// The chosen language, or else that of the system.
+fn language(chosen: Option<&str>) -> &'static str {
+    let system = || ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_default();
+    if chosen.map_or_else(system, Into::into).starts_with("es") { "es" } else { "en" }
+}
+
+/// Started from the login screen or GRUB: Korogame is the whole session.
+pub fn alone() -> bool {
+    std::env::var_os("KOROGAME_SESSION").is_some()
+}
+
 impl Shared {
     fn keep(&self, picture: Vec<u8>) -> u32 {
         let mut still = self.still.lock().unwrap();
-        *still = (still.0 + 1, picture);
-        still.0
+        still.0 += 1;
+        let n = still.0;
+        still.1.push((n, picture));
+        if still.1.len() > 12 {
+            still.1.remove(0);
+        }
+        n
     }
     /// Until the interface shows that picture, so that nothing flashes in between. Never long.
     fn wait_drawn(&self, n: u32) {
@@ -196,7 +234,9 @@ impl Shared {
     }
     /// Lets a Windows game go on and shows it.
     fn go_on(&self, id: &str) -> io::Result<()> {
-        self.held.lock().unwrap().take_if(|h| h.0.id == id);
+        self.held.lock().unwrap().retain(|h| h.0.id != id);
+        // The one that has the screen is the last: the Xbox button pauses that one.
+        self.pc.lock().unwrap().sort_by_key(|g| g.id == id);
         let _ = run::freeze(&self.store, id, false); // it may not have been frozen
         desktop::front(&run::numbers(&self.store, id), true)
     }
@@ -215,8 +255,11 @@ fn play_console(s: &Shared, g: &Game, spot: bool) -> io::Result<Value> {
     if s.formats.list.is_empty() {
         return Err(io::Error::other("this graphics driver cannot share pictures between programs"));
     }
-    if s.busy.swap(true, Ordering::Relaxed) {
-        return Err(io::Error::other("another console game is still running"));
+    if s.consoles.lock().unwrap().iter().any(|c| c.1 == g.platform) {
+        return Err(io::Error::other("another game of this console is still running"));
+    }
+    if s.starting.swap(true, Ordering::Relaxed) {
+        return Err(io::Error::other("another console game is still starting"));
     }
     let size = *s.size.lock().unwrap();
     match Session::start(&s.store, g, spot, size, s.formats.clone(), s.proxy.clone()) {
@@ -225,7 +268,7 @@ fn play_console(s: &Shared, g: &Game, spot: bool) -> io::Result<Value> {
             Ok(json!({}))
         }
         Err(e) => {
-            s.busy.store(false, Ordering::Relaxed);
+            s.starting.store(false, Ordering::Relaxed);
             Err(e)
         }
     }
@@ -251,7 +294,17 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
         };
     }
     if path == "api/still" {
-        return Reply::ok("image/jpeg", s.still.lock().unwrap().1.clone());
+        let n = query.get("n").and_then(|n| n.parse().ok()).unwrap_or(0);
+        return match s.still.lock().unwrap().1.iter().find(|p| p.0 == n) {
+            Some(p) => Reply::ok("image/jpeg", p.1.clone()),
+            None => Reply::error(StatusCode::NOT_FOUND, "no such picture"),
+        };
+    }
+    if let Some(name) = path.strip_prefix("visuals/") {
+        return match music::visuals(store, name) {
+            Some(b) => Reply::ok("text/javascript; charset=utf-8", b),
+            None => Reply::error(StatusCode::NOT_FOUND, "the visuals are not installed"),
+        };
     }
     if path == "api/picture" {
         return match online::picture(query.get("url").map(String::as_str).unwrap_or("")) {
@@ -282,11 +335,12 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
             let mut ui = store.ui();
             ui.skin = query.get("skin").cloned().or(ui.skin);
             ui.sound = query.get("sound").and_then(|v| v.parse().ok()).or(ui.sound);
+            ui.visual = query.get("visual").cloned().or(ui.visual);
             match query.is_empty() {
                 false => store.save_ui(&ui).map(|()| json!(ui)),
                 true => {
                     let player = std::env::var("USER").unwrap_or_default();
-                    Ok(json!({ "skin": ui.skin, "recent": ui.recent, "sound": ui.sound.unwrap_or(2), "player": player, "padRefused": korogame_core::pads::refused(), "platforms": console::list(), "hidden": ui.hidden, "startSound": korogame_core::xbox::has_start(store, ui.skin.as_deref().unwrap_or("metro")), "original": skins::original(store), "session": std::env::var_os("KOROGAME_SESSION").is_some(), "noIntro": std::env::var_os("KOROGAME_NO_INTRO").is_some() }))
+                    Ok(json!({ "skin": ui.skin, "recent": ui.recent, "sound": ui.sound.unwrap_or(2), "player": player, "lang": language(ui.lang.as_deref()), "music": music::installed(store), "words": std::env::var_os("KOROGAME_WORDS").is_some(), "visual": ui.visual, "padRefused": korogame_core::pads::refused(), "platforms": console::list(), "hidden": ui.hidden, "startSound": korogame_core::xbox::has_start(store, ui.skin.as_deref().unwrap_or("metro")), "original": skins::original(store), "session": alone() }))
                 }
             }
         }
@@ -353,7 +407,24 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
         "api/pads" => Ok(s.pads.list()),
         "api/sheet" if arg("sheet") == "pads" => Ok(s.pads.sheet()),
         "api/sheet" if arg("sheet") == "bluetooth" => Ok(s.bluetooth.sheet()),
+        "api/sheet" if arg("sheet") == "general" => Ok(general()),
+        "api/set" if arg("sheet") == "general" => {
+            let _ = s.proxy.send_event(Event::Window("full".into()));
+            Ok(json!({ "note": "", "sheet": general() }))
+        }
         "api/sheet" if arg("sheet") == "wifi" => Ok(s.wifi.sheet()),
+        // One question for the player's buttons and pictures, see music/main.go. Looking does not start it.
+        "api/music" => match arg("do") {
+            "state" | "levels" | "pause" if !s.music.on() => Ok(Value::Null),
+            what @ ("state" | "levels" | "pause" | "toggle" | "next" | "prev" | "seek" | "volume" | "art") => s.music.ask(store, json!({ "do": what, "text": arg("text"), "number": arg("number").parse::<f64>().unwrap_or(0.0) })),
+            _ => Err(io::Error::other("unknown command")),
+        },
+        "api/sheet" if arg("sheet").starts_with("music") => s.music.sheet(store, arg("sheet"), arg("id")),
+        "api/set" if arg("sheet").starts_with("music") => s.music.set(store, arg("sheet"), arg("id"), arg("key"), arg("value")),
+        "api/set" if arg("sheet") == "sounds" && arg("key") == "reset" => korogame_core::xbox::reset_sounds(store).and_then(|()| {
+            s.sounds.forget();
+            Ok(json!({ "note": "The sounds are as they were at the start", "sheet": sheet::show(store, "sounds", None)? }))
+        }),
         "api/set" if ["pads", "bluetooth", "wifi"].contains(&arg("sheet")) => {
             let (key, value) = (arg("key"), arg("value"));
             match arg("sheet") {
@@ -365,8 +436,9 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
         "api/sheet" => sheet::show(store, arg("sheet"), game().ok().as_ref()),
         "api/set" => {
             // Emulators write their settings when they end, over anything changed meanwhile.
-            let console = Platform::from_key(arg("sheet").trim_start_matches("import-")).is_some() || game().is_ok_and(|g| g.platform != Platform::Pc) && !arg("sheet").starts_with("cover");
-            if s.busy.load(Ordering::Relaxed) && (console || ["saves", "saves-in"].contains(&arg("sheet"))) {
+            let console = Platform::from_key(arg("sheet").trim_start_matches("import-")).or_else(|| game().ok().map(|g| g.platform).filter(|_| !arg("sheet").starts_with("cover")));
+            let running = s.consoles.lock().unwrap().clone();
+            if running.iter().any(|c| Some(c.1) == console || ["saves", "saves-in"].contains(&arg("sheet"))) {
                 Err(io::Error::other("quit the running game first"))
             } else {
                 sheet::set(store, arg("sheet"), game().ok().as_ref(), arg("key"), arg("value"))
@@ -399,7 +471,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
             _ => Err(io::Error::other("unknown command")),
         }
         .map(|c| {
-            let _ = s.proxy.send_event(Event::Game(c));
+            let _ = s.proxy.send_event(Event::Game(c, arg("id").into()));
             json!({})
         }),
         _ => return Reply::error(StatusCode::NOT_IMPLEMENTED, "This menu is not ready yet"),

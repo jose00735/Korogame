@@ -6,7 +6,8 @@ version.workspace = true
 
 [dependencies]
 korogame-core = { path = "../core" }
-servo = "0.9.0"
+# webgl: for the pictures of the music player
+servo = { version = "0.9.0", features = ["webgl"] }
 winit = "0.30"
 euclid = "0.22"
 url = "2"

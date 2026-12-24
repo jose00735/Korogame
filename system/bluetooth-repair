@@ -1,0 +1,82 @@
+#!/bin/bash
+# Brings the Bluetooth adapter back and starts Bluetooth. Run as root by korogame-bluetooth.service, which players may
+# start without a password. It takes no input: what it does depends only on the state of the computer.
+set -u
+SYS="${KOROGAME_TEST_SYS:-/sys}" # for tests/bluetooth-repair.sh
+if [ -z "${KOROGAME_TEST_SYS:-}" ]; then
+    PATH=/usr/bin
+    log() { journalctl -k -b -o cat --no-pager -n 4000; }
+    nap() { sleep "$1"; }
+    service() { systemctl "$@"; }
+else
+    log() { cat "$SYS/log"; }; nap() { :; }; service() { echo "systemctl $*"; }; modprobe() { :; }; rfkill() { :; }
+fi
+adapter() { compgen -G "$SYS/class/bluetooth/hci*" >/dev/null; }
+wait_for_it() { local i; for i in 1 2 3 4 5 6 7 8; do adapter && return 0; nap 1; done; return 1; }
+write() { echo "$2: $1"; echo "$1" >"$2"; }
+
+# 1. A USB adapter that is there, but may hang: disconnect and connect it by software.
+usb_adapters() {
+    local d
+    for d in "$SYS"/bus/usb/devices/*; do
+        # Class E0/01/01 is Bluetooth; on the device or on its first part.
+        if [ "$(cat "$d/bDeviceClass" "$d/bDeviceSubClass" "$d/bDeviceProtocol" 2>/dev/null | tr -d '\n ')" = e00101 ] ||
+            { [ -d "$d/${d##*/}:1.0" ] && [ "$(cd "$d/${d##*/}:1.0" && cat bInterfaceClass bInterfaceSubClass bInterfaceProtocol 2>/dev/null | tr -d '\n ')" = e00101 ]; }; then
+            echo "$d"
+        fi
+    done
+}
+# 2. Ports where the kernel gave up on a device, newest message first: "usb usb3-port5: unable to enumerate USB device".
+dead_ports() {
+    log | sed -nE 's/^usb (usb([0-9]+)|([0-9]+-[0-9.]+))-port([0-9]+): (unable to enumerate USB device|Cannot enable.*)$/\2 \3 \4/p; s/^usb ([0-9]+)-([0-9]+): device (descriptor read|not accepting address).*error -[0-9]+$/\1  \2/p' |
+        tac | awk '!seen[$0]++' | head -4
+}
+port_folder() { # "3  5": port 5 of bus 3; " 1-2 4": port 4 of the hub 1-2
+    if [[ "$1" =~ ^([0-9]+)\ \ ([0-9]+)$ ]]; then echo "$SYS/bus/usb/devices/usb${BASH_REMATCH[1]}/${BASH_REMATCH[1]}-0:1.0/usb${BASH_REMATCH[1]}-port${BASH_REMATCH[2]}"
+    elif [[ "$1" =~ ^\ ([0-9.-]+)\ ([0-9]+)$ ]]; then echo "$SYS/bus/usb/devices/${BASH_REMATCH[1]}/${BASH_REMATCH[1]}:1.0/${BASH_REMATCH[1]}-port${BASH_REMATCH[2]}"; fi
+}
+# 3. The USB controller of such a port, only if nothing but hubs hangs on it: never a keyboard or a disk.
+controller_of() { # port folder
+    local pci d buses
+    pci="$(readlink -f "$1")"; pci="${pci%%/usb[0-9]*}"
+    [ -e "$pci/driver" ] || return 1
+    [ "$(basename "$(readlink -f "$pci/driver")")" = xhci_hcd ] || return 1
+    buses="$(find "$pci"/usb*/ -name bDeviceClass 2>/dev/null)"
+    [ -n "$buses" ] || return 1
+    while read -r d; do [ "$(tr -d ' \n' <"$d")" = 09 ] || return 1; done <<<"$buses"
+    echo "$pci"
+}
+
+rfkill unblock bluetooth
+modprobe btusb
+if adapter; then
+    while read -r d; do
+        [ -n "$d" ] && [ -w "$d/authorized" ] || continue
+        write 0 "$d/authorized"; nap 1; write 1 "$d/authorized"
+    done < <(usb_adapters)
+    wait_for_it
+elif ! wait_for_it; then
+    mapfile -t ports < <(dead_ports)
+    for p in "${ports[@]}"; do
+        f="$(port_folder "$p")"
+        [ -n "$f" ] && [ -w "$f/disable" ] || continue
+        # Nothing on this port that works.
+        [ ! -e "$f/device" ] || continue
+        write 1 "$f/disable"; nap 3; write 0 "$f/disable"
+        wait_for_it && break
+    done
+    if ! adapter; then
+        done_=" "
+        for p in "${ports[@]}"; do
+            f="$(port_folder "$p")"
+            [ -n "$f" ] && c="$(controller_of "$f")" || continue
+            case "$done_" in *" $c "*) continue ;; esac
+            done_+="$c "
+            drv="$(readlink -f "$c/driver")"
+            write "${c##*/}" "$drv/unbind"; nap 3; write "${c##*/}" "$drv/bind"
+            wait_for_it && break
+        done
+    fi
+fi
+adapter || { echo "The adapter does not answer"; exit 1; }
+service restart bluetooth.service

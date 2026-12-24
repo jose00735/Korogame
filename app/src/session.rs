@@ -6,11 +6,14 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::KeyCode;
 
 pub struct Session {
     pub server: Server,
+    /// Tells its events from those of other games.
+    pub number: u64,
     pub id: String,
     pub title: String,
     pub platform: Platform,
@@ -24,7 +27,9 @@ impl Session {
         console::ready(store, game.platform)?;
         let console = console::of(game.platform).ok_or_else(|| io::Error::other("not a console game"))?;
         let (ours, theirs) = UnixStream::pair()?;
-        let server = Server::start(ours, formats, proxy.clone())?;
+        static COUNT: AtomicU64 = AtomicU64::new(1);
+        let number = COUNT.fetch_add(1, Ordering::Relaxed);
+        let server = Server::start(ours, formats, proxy.clone(), number)?;
         let fd = theirs.as_raw_fd();
         let log = std::fs::File::create(store.data.join("logs").join(format!("{}.log", console.part)))?;
         let mut c: Command = console.command(store);
@@ -49,15 +54,15 @@ impl Session {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                     said |= v["event"] == "exit" || v["event"] == "error";
-                    let _ = proxy.send_event(Event::Emulator(v));
+                    let _ = proxy.send_event(Event::Emulator(number, v));
                 }
             }
             if !said {
-                let _ = proxy.send_event(Event::Emulator(serde_json::json!({ "event": "error", "text": format!("{engine} stopped unexpectedly. Its last messages are in Korogame's folder logs") })));
+                let _ = proxy.send_event(Event::Emulator(number, serde_json::json!({ "event": "error", "text": format!("{engine} stopped unexpectedly. Its last messages are in Korogame's folder logs") })));
             }
-            let _ = proxy.send_event(Event::Ended);
+            let _ = proxy.send_event(Event::Ended(number));
         });
-        Ok(Session { server, id: game.id.clone(), title: game.title.clone(), platform: game.platform, engine: console.engine, child, input })
+        Ok(Session { server, number, id: game.id.clone(), title: game.title.clone(), platform: game.platform, engine: console.engine, child, input })
     }
 
     /// A command for the emulator, see emulators/common/korogame.h.

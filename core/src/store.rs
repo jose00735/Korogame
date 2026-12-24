@@ -73,6 +73,10 @@ pub struct Ui {
     pub hidden: Vec<Platform>,
     /// Do not ask about the Windows partition.
     pub no_windows: bool,
+    /// "en" or "es"; none: the language of the system.
+    pub lang: Option<String>,
+    /// The picture of the music player.
+    pub visual: Option<String>,
 }
 
 pub struct Store {

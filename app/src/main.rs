@@ -5,6 +5,7 @@ mod builder;
 mod desktop;
 mod display;
 mod draw;
+mod music;
 mod pad;
 mod session;
 mod skins;
@@ -38,9 +39,10 @@ pub enum Event {
     /// A button for the interface: from a player's controller, or from --press (player 0).
     Button(String, usize),
     Started(session::Session),
-    Picture,
-    Emulator(serde_json::Value),
-    Ended,
+    /// These three name the session they come from.
+    Picture(u64),
+    Emulator(u64, serde_json::Value),
+    Ended(u64),
     /// A Windows game ended.
     Pc(serde_json::Value),
     /// A game was paused: what the interface needs to show its menu.
@@ -51,10 +53,11 @@ pub enum Event {
     Build(serde_json::Value),
     /// "full" switches between window and full screen, "quit" closes Korogame.
     Window(String),
-    /// resume, stop, save, load: from the in-game menu.
-    Game(String),
+    /// resume, stop, save, load for the game with this id: from the in-game menu.
+    Game(String, String),
 }
 
+type Buffer = Option<wayland_server::protocol::wl_buffer::WlBuffer>;
 struct State {
     window: Window,
     servo: Servo,
@@ -63,9 +66,12 @@ struct State {
     api: api::Api,
     mouse: Cell<DevicePoint>,
     painter: Option<draw::Painter>,
+    /// The console game that has the window, or had it last.
     game: RefCell<Option<session::Session>>,
+    /// Paused ones behind it, each with its last picture.
+    parked: RefCell<Vec<(session::Session, Buffer)>>,
     /// The picture on the window, which the emulator must not draw over yet.
-    shown: RefCell<Option<wayland_server::protocol::wl_buffer::WlBuffer>>,
+    shown: RefCell<Buffer>,
     /// The game has the screen and the keyboard, not the interface.
     playing: Cell<bool>,
     /// The PS2 game is paused, but its last picture stays until the menu is ready.
@@ -82,6 +88,10 @@ impl State {
         }
     }
     fn full_screen(&self) {
+        // Without a desktop there is nothing next to Korogame.
+        if api::alone() {
+            return;
+        }
         self.window.set_fullscreen(self.window.fullscreen().is_none().then_some(Fullscreen::Borderless(None)));
     }
     fn command(&self, c: &str) {
@@ -143,6 +153,38 @@ impl State {
             gl.read_pixels(0, 0, size.width as i32, size.height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut raw)));
         }
         Ok((size.width as usize, size.height as usize, raw))
+    }
+    /// Puts the paused game that has the window aside.
+    fn park(&self) {
+        let shown = self.shown.take();
+        if let Some(g) = self.game.take() {
+            self.parked.borrow_mut().push((g, shown));
+        }
+    }
+    /// Brings the console game with this id to the window's place, still paused. False: there is none.
+    fn bring(&self, id: &str) -> bool {
+        if self.game.borrow().as_ref().is_some_and(|g| g.id == id) {
+            return true;
+        }
+        let Some(i) = self.parked.borrow().iter().position(|(g, _)| g.id == id) else { return false };
+        let (mut g, shown) = self.parked.borrow_mut().remove(i);
+        self.park();
+        let size = self.window.inner_size();
+        g.send(&format!("size {} {}", size.width, size.height)); // it may have changed meanwhile
+        self.shown.replace(shown);
+        self.game.replace(Some(g));
+        true
+    }
+    /// Pictures of paused games are accepted too, or their emulators wait forever.
+    fn accept(&self, g: &session::Session, shown: &mut Buffer) {
+        let newest = g.server.shared.lock().unwrap().newest.take();
+        if let Some(old) = newest.and_then(|n| shown.replace(n)) {
+            old.release();
+        }
+        g.server.shown(self.start.elapsed().as_millis() as u32);
+    }
+    fn is_front(&self, number: u64) -> bool {
+        self.game.borrow().as_ref().is_some_and(|g| g.number == number)
     }
     fn resume(&self) {
         self.playing.set(self.game.borrow().is_some());
@@ -227,10 +269,17 @@ impl ApplicationHandler<Event> for App {
             Event::Button(name, _) if name.starts_with("game=") => s.script(format!("openDisc(games.find(g => g.id === {:?}))", &name[5..])),
             Event::Button(name, player) => s.button(&name, player),
             Event::Started(g) => {
+                s.park();
+                s.api.console_started(&g);
                 *s.game.borrow_mut() = Some(g);
                 s.window.focus_window();
             }
-            Event::Picture => {
+            Event::Picture(n) if !s.is_front(n) => {
+                if let Some((g, shown)) = s.parked.borrow_mut().iter_mut().find(|(g, _)| g.number == n) {
+                    s.accept(g, shown);
+                }
+            }
+            Event::Picture(_) => {
                 // The first picture ends the "reading disc" animation.
                 if !s.playing.get() && s.shown.borrow().is_none() {
                     s.playing.set(true);
@@ -238,15 +287,11 @@ impl ApplicationHandler<Event> for App {
                 if s.playing.get() {
                     s.window.request_redraw();
                 } else if let Some(g) = &*s.game.borrow() {
-                    // Behind the menu: accept the picture anyway, or the emulator waits forever.
-                    let newest = g.server.shared.lock().unwrap().newest.take();
-                    if let Some(old) = newest.and_then(|n| s.shown.replace(Some(n))) {
-                        old.release();
-                    }
-                    g.server.shown(s.start.elapsed().as_millis() as u32);
+                    s.accept(g, &mut s.shown.borrow_mut()); // behind the menu
                 }
             }
-            Event::Emulator(v) => {
+            Event::Emulator(n, v) if !s.is_front(n) => eprintln!("a game in the background: {v}"),
+            Event::Emulator(_, v) => {
                 if v["event"] == "error" {
                     eprintln!("{}: {v}", s.game.borrow().as_ref().map_or("emulator", |g| g.engine));
                     // Once there is a picture, problems are not fatal (no sound, for example).
@@ -268,15 +313,26 @@ impl ApplicationHandler<Event> for App {
                 s.playing.set(false);
                 s.window.request_redraw();
             }
-            Event::Ended => {
+            Event::Ended(n) if !s.is_front(n) => {
+                let i = s.parked.borrow().iter().position(|(g, _)| g.number == n);
+                if let Some(i) = i {
+                    let (g, _) = s.parked.borrow_mut().remove(i);
+                    let id = g.id.clone();
+                    g.finish();
+                    s.api.console_ended(&id);
+                    s.script(format!("korogameSession({})", serde_json::json!(id)));
+                }
+            }
+            Event::Ended(_) => {
                 s.leaving.set(false);
                 s.playing.set(false);
                 s.shown.replace(None);
                 if let Some(g) = s.game.take() {
+                    let id = g.id.clone();
                     g.finish();
+                    s.api.console_ended(&id);
+                    s.script(format!("korogameSession({})", serde_json::json!(id)));
                 }
-                s.api.set_busy(false);
-                s.script("korogameSession(null)".into());
                 s.window.request_redraw();
             }
             Event::Window(c) if c == "full" => s.full_screen(),
@@ -289,11 +345,21 @@ impl ApplicationHandler<Event> for App {
                 s.script(format!("korogamePc({v})"));
             }
             Event::Build(v) => s.script(format!("korogameBuild({v})")),
-            Event::Game(c) if c == "resume" => s.resume(),
-            Event::Game(c) if c == "stop" || c == "park" => s.command(&c), // Event::Ended follows
-            Event::Game(c) => {
-                s.command(&c);
-                s.resume(); // the emulator only works on commands while it runs
+            // Event::Ended follows
+            Event::Game(c, id) if c == "stop" || c == "park" => {
+                if s.game.borrow().as_ref().is_some_and(|g| g.id == id) {
+                    s.command(&c);
+                } else if let Some((g, _)) = s.parked.borrow_mut().iter_mut().find(|(g, _)| g.id == id) {
+                    g.send(&c);
+                }
+            }
+            Event::Game(c, id) => {
+                if s.bring(&id) {
+                    if c != "resume" {
+                        s.command(&c);
+                    }
+                    s.resume(); // the emulator only works on commands while it runs
+                }
             }
         }
         s.share();
@@ -381,7 +447,7 @@ impl ApplicationHandler<Event> for App {
 impl App {
     fn open(&self, events: &ActiveEventLoop) -> Result<Rc<State>, Box<dyn Error>> {
         let mut attributes = Window::default_attributes().with_title("Korogame").with_name("korogame", "korogame").with_inner_size(winit::dpi::LogicalSize::new(1280, 720));
-        if !self.windowed {
+        if !self.windowed || api::alone() {
             attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = events.create_window(attributes)?;
@@ -392,9 +458,9 @@ impl App {
         let formats = painter.as_ref().map(|p| p.formats.clone()).unwrap_or_default();
         let api = api::Api::new(self.proxy.clone(), formats, self.pads.clone())?;
         api.set_size(window.inner_size().into());
-        let servo = ServoBuilder::default().event_loop_waker(Box::new(Waker(self.proxy.clone()))).build();
+        let servo = ServoBuilder::default().preferences(servo::Preferences { dom_webgl2_enabled: true, ..Default::default() }).event_loop_waker(Box::new(Waker(self.proxy.clone()))).build();
         let scale = window.scale_factor() as f32;
-        let s = Rc::new(State { window, servo, context: Rc::new(context), webview: RefCell::default(), api, mouse: Cell::default(), painter, game: RefCell::default(), shown: RefCell::default(), playing: Cell::default(), leaving: Cell::default(), focused: Cell::new(true), start: std::time::Instant::now() });
+        let s = Rc::new(State { window, servo, context: Rc::new(context), webview: RefCell::default(), api, mouse: Cell::default(), painter, game: RefCell::default(), parked: RefCell::default(), shown: RefCell::default(), playing: Cell::default(), leaving: Cell::default(), focused: Cell::new(true), start: std::time::Instant::now() });
         let view = WebViewBuilder::new(&s.servo, s.context.clone())
             .url(HOME.parse()?)
             .hidpi_scale_factor(Scale::new(scale))

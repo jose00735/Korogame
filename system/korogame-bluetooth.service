@@ -1,0 +1,12 @@
+[Unit]
+Description=Korogame: wake the Bluetooth adapter up
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/korogame/system/bluetooth-repair
+TimeoutStartSec=90
+PrivateNetwork=yes
+ProtectHome=yes
+PrivateTmp=yes

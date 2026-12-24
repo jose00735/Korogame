@@ -3,6 +3,7 @@ use korogame_core::sheet::{action, careful, choice};
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +30,13 @@ struct Inner {
     /// There was an adapter since the start of Korogame.
     had: AtomicBool,
     searching: AtomicBool,
+    /// Connect the first new controller that the search finds.
+    any: AtomicBool,
+    /// What happens in the background, or went wrong there, for the menu.
+    news: Mutex<String>,
+    /// When the adapter was last repaired without being asked.
+    repaired: Mutex<Option<Instant>>,
+    repairing: AtomicBool,
     /// The device being paired: requests of any other one are refused.
     pairing: Arc<Mutex<String>>,
 }
@@ -66,6 +74,7 @@ impl Agent {
 #[derive(Debug, Clone, PartialEq)]
 struct Device {
     path: String,
+    address: String,
     name: String,
     icon: String,
     paired: bool,
@@ -86,7 +95,7 @@ fn devices(all: &Objects, adapter: &str) -> Vec<Device> {
         // Without a name there is only an address, which tells nobody anything.
         let name = text(p, "Name");
         let d = Device {
-            path: path.to_string(), icon: text(p, "Icon"), paired: yes(p, "Paired"), connected: yes(p, "Connected"),
+            path: path.to_string(), address: text(p, "Address"), icon: text(p, "Icon"), paired: yes(p, "Paired"), connected: yes(p, "Connected"),
             signal: p.get("RSSI").and_then(|v| i16::try_from(v).ok()),
             battery: i.get("org.bluez.Battery1").and_then(|b| u8::try_from(b.get("Percentage")?).ok()),
             name: if name.is_empty() { text(p, "Alias") } else { name.clone() },
@@ -125,7 +134,62 @@ fn explain(e: &zbus::Error) -> String {
     }
 }
 
+/// The driver found an adapter. Without one, Linux does not even start its Bluetooth service.
+fn driver() -> bool {
+    std::fs::read_dir("/sys/class/bluetooth").is_ok_and(|mut d| d.next().is_some())
+}
+const REPAIR: &str = "korogame-bluetooth.service";
+const NOT_SET_UP: &str = "Korogame may not repair Bluetooth yet. Once, in a terminal: korogame-build bluetooth";
+/// A controller that is connected also has to become something that games can read.
+fn readable(address: &str) -> bool {
+    let all = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default().to_lowercase();
+    all.split("\n\n").any(|d| d.contains(&format!("uniq={}", address.to_lowercase())) && d.contains(" js"))
+}
+
 impl Bluetooth {
+    /// Looks after the adapter from the start of Korogame on: some fall asleep or off the bus.
+    pub fn watch(&self) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            loop {
+                if !me.works() && me.0.repaired.lock().unwrap().is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+                    *me.0.repaired.lock().unwrap() = Some(Instant::now());
+                    let _ = me.repair().inspect_err(|e| eprintln!("bluetooth: {e}"));
+                }
+                std::thread::sleep(Duration::from_secs(20));
+            }
+        });
+    }
+    fn works(&self) -> bool {
+        self.bus().and_then(|b| Self::objects(&b)).is_ok_and(|a| Self::adapter(&a).is_some())
+    }
+    /// Asks systemd for the one service that may wake the adapter up. It never asks for a password:
+    /// a rule that comes with Korogame allows it, or it is refused.
+    fn repair(&self) -> io::Result<()> {
+        if self.0.repairing.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let run = || -> io::Result<()> {
+            let bus = Connection::system().map_err(other)?;
+            let manager = Proxy::new(&bus, "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager").map_err(other)?;
+            manager.call::<_, _, OwnedObjectPath>("StartUnit", &(REPAIR, "replace")).map_err(|e| {
+                eprintln!("{REPAIR}: {e}");
+                other(NOT_SET_UP)
+            })?;
+            for _ in 0..80 {
+                std::thread::sleep(Duration::from_millis(500));
+                if self.works() {
+                    return Ok(());
+                }
+            }
+            Err(other(if driver() { "The adapter is there, but Linux' Bluetooth service does not answer" } else { "The Bluetooth adapter does not answer, not even after a restart of its connection. Shut the computer down, switch its power supply off for ten seconds, and start again" }))
+        };
+        let r = run();
+        *self.0.news.lock().unwrap() = r.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        self.0.repairing.store(false, Ordering::Relaxed);
+        r
+    }
     fn bus(&self) -> zbus::Result<Connection> {
         let mut bus = self.0.bus.lock().unwrap();
         if let Some(b) = &*bus {
@@ -136,6 +200,11 @@ impl Bluetooth {
         Ok(b)
     }
     fn objects(bus: &Connection) -> zbus::Result<Objects> {
+        // Without an adapter the service never starts, and a question to it would wait for that in vain.
+        let there: bool = Proxy::new(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")?.call("NameHasOwner", &(BLUEZ))?;
+        if !there && !driver() {
+            return Err(zbus::Error::Failure("no adapter".into()));
+        }
         Proxy::new(bus, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager")?.call("GetManagedObjects", &())
     }
     fn adapter(all: &Objects) -> Option<(String, bool)> {
@@ -147,16 +216,18 @@ impl Bluetooth {
 
     pub fn sheet(&self) -> Json {
         let show = |lines: Vec<String>, rows: Vec<Json>| json!({ "title": "Bluetooth", "lines": lines, "rows": rows, "live": true });
-        let all = match self.bus().and_then(|b| Self::objects(&b)) {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("bluetooth: {e}");
-                return show(vec!["Linux' Bluetooth service (bluez) is not running".into()], vec![action("service", "Start it", "The system may ask for a password")]);
-            }
-        };
+        let all = self.bus().and_then(|b| Self::objects(&b)).unwrap_or_default();
         let Some((adapter, on)) = Self::adapter(&all) else {
-            let gone = self.0.had.load(Ordering::Relaxed);
-            return show(vec![if gone { "The Bluetooth adapter stopped answering. Plug it in again; a built-in one comes back after the computer was switched off completely" } else { "This computer has no Bluetooth, or its adapter is not plugged in" }.into()], vec![]);
+            if self.0.repairing.load(Ordering::Relaxed) {
+                return show(vec!["Waking the Bluetooth adapter up".into()], vec![]);
+            }
+            let mut lines = vec![];
+            if !Path::new("/usr/lib/bluetooth/bluetoothd").exists() {
+                return show(vec!["Linux' Bluetooth service is not installed. In a terminal: sudo pacman -S bluez".into()], vec![]);
+            }
+            lines.push(if driver() { "Linux' Bluetooth service is not running" } else if self.0.had.load(Ordering::Relaxed) { "The Bluetooth adapter stopped answering" } else { "Linux finds no Bluetooth adapter" }.to_string());
+            lines.push(match self.0.news.lock().unwrap().as_str() { "" => "If it is plugged in, plug it in again".to_string(), n => n.to_string() });
+            return show(lines, vec![action("repair", "Repair Bluetooth", "Wakes the adapter up and starts Bluetooth again. This takes up to half a minute")]);
         };
         self.0.had.store(true, Ordering::Relaxed);
         let mut rows = vec![choice("power", "Bluetooth", if on { "1" } else { "0" }, &[("1", "On"), ("0", "Off")], "")];
@@ -175,9 +246,13 @@ impl Bluetooth {
             rows.push(action(&format!("pair:{}", d.path), &format!("Pair {}", d.name), &format!("{}. New", kind(&d.icon))));
         }
         let searching = self.0.searching.load(Ordering::Relaxed);
-        rows.insert(1, action("search", if searching { "Searching" } else { "Search for new devices" }, "For half a minute, or until you leave this menu"));
+        let any = searching && self.0.any.load(Ordering::Relaxed);
+        rows.insert(1, action("any", if any { "Waiting for a controller" } else { "Add a controller" }, "Connects the first new controller that is in pairing mode"));
+        rows.insert(2, action("search", if searching && !any { "Searching" } else { "Search for all devices" }, "For half a minute, or until you leave this menu"));
+        rows.push(careful("repair", "Repair Bluetooth", "For when nothing connects any more: starts the adapter and Bluetooth again"));
+        let news = Some(self.0.news.lock().unwrap().clone()).filter(|n| !n.is_empty());
         if !searching {
-            return show(vec!["Known controllers connect by themselves when you switch them on".into(), "For a new one, choose Search for new devices".into()], rows);
+            return show(news.into_iter().chain(["Known controllers connect by themselves when you switch them on".into(), "For a new one, choose Add a controller".into()]).collect(), rows);
         }
         show(vec![
             "Searching. Put the controller into pairing mode:".into(),
@@ -199,6 +274,19 @@ impl Bluetooth {
                 a.call::<_, _, ()>("StartDiscovery", &())?;
                 while me.0.looked.lock().unwrap().is_some_and(|l| l.elapsed() < Duration::from_secs(5)) && me.0.until.lock().unwrap().is_some_and(|u| Instant::now() < u) {
                     std::thread::sleep(Duration::from_millis(250));
+                    if me.0.any.load(Ordering::Relaxed) {
+                        let new = devices(&Self::objects(&bus)?, &adapter).into_iter().find(|d| d.icon == "input-gaming" && !d.paired && d.signal.is_some());
+                        if let Some(d) = new {
+                            // On its own thread: it waits for the end of this search.
+                            let me = me.clone();
+                            std::thread::spawn(move || {
+                                *me.0.news.lock().unwrap() = format!("Connecting {}", d.name);
+                                let r = me.set(&format!("pair:{}", d.path), "");
+                                *me.0.news.lock().unwrap() = r.unwrap_or_else(|e| e.to_string());
+                            });
+                            break;
+                        }
+                    }
                 }
                 a.call("StopDiscovery", &())
             };
@@ -210,9 +298,8 @@ impl Bluetooth {
     }
 
     pub fn set(&self, key: &str, value: &str) -> io::Result<String> {
-        if key == "service" {
-            let done = std::process::Command::new("systemctl").args(["start", "bluetooth.service"]).status()?;
-            return if done.success() { Ok("Started".into()) } else { Err(other("it could not be started: is the package bluez installed?")) };
+        if key == "repair" {
+            return self.repair().map(|()| "Bluetooth works again".into());
         }
         let bus = self.bus().map_err(other)?;
         let all = Self::objects(&bus).map_err(other)?;
@@ -232,9 +319,11 @@ impl Bluetooth {
             }
             return Err(other("Bluetooth could not be switched"));
         }
-        if key == "search" {
+        if key == "search" || key == "any" {
+            self.0.news.lock().unwrap().clear();
+            self.0.any.store(key == "any", Ordering::Relaxed);
             *self.0.looked.lock().unwrap() = Some(Instant::now());
-            *self.0.until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(30));
+            *self.0.until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(if key == "any" { 60 } else { 30 }));
             self.search(adapter.clone());
             return Ok("Searching".into());
         }
@@ -256,12 +345,21 @@ impl Bluetooth {
                 // Registered already: the same connection stays.
                 let _: zbus::Result<()> = agents.call("RegisterAgent", &(ObjectPath::from_static_str_unchecked("/korogame/agent"), "NoInputNoOutput"));
                 *self.0.pairing.lock().unwrap() = path.into();
-                let r = self.pair(&dev);
+                let mut r = self.pair(&dev);
+                if let Err(e) = &r {
+                    // Old keys on either side: forget everything and start over while it is still in pairing mode.
+                    eprintln!("bluetooth: {}: {e}. Once more from the start", d.name);
+                    r = self.again(&bus, &a, path).and_then(|()| self.pair(&dev));
+                }
                 self.0.pairing.lock().unwrap().clear();
                 r.map_err(say)?;
-                Ok(format!("{} is connected", d.name))
+                self.check(&d)
             }
-            "on" => dev.call::<_, _, ()>("Connect", &()).map_err(say).map(|()| format!("{} is connected", d.name)),
+            "on" => {
+                let _ = dev.set_property("Trusted", true);
+                Self::connect(&dev).map_err(say)?;
+                self.check(&d)
+            }
             "off" => dev.call::<_, _, ()>("Disconnect", &()).map_err(say).map(|()| format!("{} is disconnected", d.name)),
             "forget" => {
                 let p = ObjectPath::try_from(path).map_err(other)?;
@@ -277,6 +375,36 @@ impl Bluetooth {
         }
         // Trusted ones may come back by themselves when they are switched on.
         dev.set_property("Trusted", true)?;
+        Self::connect(dev)
+    }
+    /// Forgets a device and waits until it is found again.
+    fn again(&self, bus: &Connection, adapter: &Proxy<'_>, path: &str) -> zbus::Result<()> {
+        let _: zbus::Result<()> = adapter.call("RemoveDevice", &(ObjectPath::try_from(path)?));
+        adapter.call::<_, _, ()>("StartDiscovery", &())?;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(300));
+            if Self::objects(bus)?.keys().any(|p| p.as_str() == path) {
+                break;
+            }
+        }
+        adapter.call("StopDiscovery", &())
+    }
+    /// Connected is not enough: some controllers need their driver.
+    fn check(&self, d: &Device) -> io::Result<String> {
+        if d.icon == "input-gaming" && !d.address.is_empty() {
+            for i in 0.. {
+                if readable(&d.address) {
+                    break;
+                }
+                if i == 25 {
+                    return Err(other(if korogame_core::pads::refused() { "It is connected, but Linux cannot read it. In a terminal: korogame-build controller" } else { "It is connected, but Linux does not see a controller. Switch it off and on again" }));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        Ok(format!("{} is connected", d.name))
+    }
+    fn connect(dev: &Proxy<'_>) -> zbus::Result<()> {
         let mut last = Ok(());
         for _ in 0..3 {
             last = dev.call::<_, _, ()>("Connect", &());

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Korogame builder: fetches, patches and compiles everything Korogame needs.
-# Runs without root, except for "setup", "controller", "steam", "session" and "grub", which ask first.
+# Runs without root, except for "setup", "controller", "bluetooth", "steam", "session" and "grub", which ask first.
 # Everything else it creates stays inside this project folder, or, when installed as a package,
 # in the folder that "korogame-build folder" shows.
 set -euo pipefail
@@ -481,7 +481,8 @@ cmd_mupen64plus() {
     zip=("MINIZIP_CFLAGS=-DNOCRYPT -DNOUNCRYPT -I$m" MINIZIP_LDLIBS= "MINIZIP_SOURCE=$m/ioapi.c $m/zip.c $m/unzip.c")
     for p in core rsp-hle audio-sdl; do
         s="$FS/src/mupen64plus-$p-$ver/projects/unix"
-        [ -z "${CLEAN:-}" ] || make -C "$s" clean >/dev/null
+        # Even "clean" stops without the core's headers.
+        [ -z "${CLEAN:-}" ] || logged "$b" make -C "$s" clean APIDIR="$FS/src/mupen64plus-core-$ver/src/api" || { tail -40 "$b"; die "$p could not be cleaned, see $b"; }
         logged "$b" make -C "$s" -j "$JOBS" all APIDIR="$FS/src/mupen64plus-core-$ver/src/api" OPTFLAGS="-O3 -march=native" $([ $p = core ] && echo "OSD=0 VULKAN=0") "${zip[@]}" || { tail -40 "$b"; die "$p failed, see $b"; }
         cp "$s"/*.so* "$out.new/"
     done
@@ -498,6 +499,93 @@ cmd_mupen64plus() {
         logged "$b" "${cc[@]}" -shared -fPIC -fvisibility=hidden "$ROOT/emulators/mupen64plus/Input.cpp" -o "$out.new/mupen64plus-input-korogame.so" $(pkg-config --cflags --libs wayland-client sdl3); } ||
         { tail -40 "$b"; die "compiling failed, see $b"; }
     finish mupen64plus "$ver" mupen64plus-korogame
+}
+
+# ---------------------------------------------------------------- music
+KORORYTHM=66f780de3de144cccfb531823e39d899ca1ee61c
+GO=1.27.5
+cmd_music() { # the player: Kororythm's engine with music/main.go around it, and its visuals
+    if [ -n "$PACKAGED" ]; then say "The music player comes with the package"; return; fi
+    mount_storage
+    local d="$FS/build/kororythm" go=go
+    say "Music player"
+    if ! command -v go >/dev/null; then
+        go="$FS/tools/go/bin/go"
+        [ -x "$go" ] && [ "$("$go" env GOVERSION)" = "go$GO" ] || {
+            fetch "https://go.dev/dl/go$GO.linux-amd64.tar.gz" "go-$GO.tar.gz"
+            [ "$(sha256sum "$CACHE/go-$GO.tar.gz" | cut -d' ' -f1)" = "$(curl -fsL "https://dl.google.com/go/go$GO.linux-amd64.tar.gz.sha256" | cut -c1-64)" ] ||
+                { rm "$CACHE/go-$GO.tar.gz"; die "the download of Go is damaged: try again"; }
+            rm -rf "$FS/tools/go"; mkdir -p "$FS/tools"; tar -xzf "$CACHE/go-$GO.tar.gz" -C "$FS/tools"
+        }
+    fi
+    rm -rf "$d"; mkdir -p "$d" "$FS/bin"
+    git -C "$d" init -q
+    git -C "$d" fetch $GITQ --depth 1 "$GH/jose00735/Kororythm-" "$KORORYTHM"
+    git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    PATH="$(dirname "$(command -v "$go")"):$PATH" GOPATH="$FS/tools/go-path" GOMODCACHE="$FS/tools/go-mod" GOCACHE="$FS/tools/go-cache" \
+        bash "$ROOT/music/build.sh" "$d" "$FS/bin/korogame-music.new"
+    mv "$FS/bin/korogame-music.new" "$FS/bin/korogame-music"
+    install -Dm644 -t "$FS/bin/visuals" "$d"/desktop/frontend/js/battery{,-presets}.js
+    say "The music player is ready"
+}
+
+# ---------------------------------------------------------------- bluetooth
+cmd_bluetooth() {
+    need sudo; need pacman
+    local d c=/etc/bluetooth/main.conf packaged="" files
+    [ ! -f /usr/lib/systemd/system/korogame-bluetooth.service ] || packaged=1
+    if [ "${1:-}" = remove ]; then
+        ask "Remove Korogame's Bluetooth settings from this system?" || die "nothing was changed"
+        sudo rm -f "$UNITS/korogame-bluetooth.service" "$SYS/bluetooth-repair" /etc/polkit-1/rules.d/50-korogame.rules /etc/modprobe.d/korogame-bluetooth.conf
+        [ ! -f "$c.before-korogame" ] || sudo mv "$c.before-korogame" "$c"
+        sudo systemctl daemon-reload
+        say "Removed. From the next start of the computer Bluetooth is as it was"
+        return
+    fi
+    d="$(mktemp -d)"
+    if [ -z "$packaged" ]; then
+        files="  $SYS/bluetooth-repair and $UNITS/korogame-bluetooth.service  (wake the adapter up when it stops answering)
+  /etc/polkit-1/rules.d/50-korogame.rules  (Korogame may start that one service without a password)
+  /etc/modprobe.d/korogame-bluetooth.conf  (the adapter does not sleep to save power)
+"
+        sed "s|/usr/lib/korogame/system/|$SYS/|" "$ROOT/system/korogame-bluetooth.service" >"$d/unit"
+    fi
+    echo "This makes Bluetooth in Korogame work without passwords:"
+    printf '%s' "${files:-}"
+    if [ -f "$c" ]; then
+        bluez_settings "$c" >"$d/main.conf"
+        cmp -s "$c" "$d/main.conf" || { echo "  $c  (known controllers connect faster and can be paired again; a copy is kept as $c.before-korogame):"; diff "$c" "$d/main.conf" | grep '^[<>]' || true; }
+    fi
+    pacman -Q bluez >/dev/null 2>&1 || echo "  the package bluez from Arch"
+    ask "Continue?" || { rm -r "$d"; die "nothing was changed"; }
+    pacman -Q bluez >/dev/null 2>&1 || sudo pacman -S --needed bluez || die "pacman did not finish"
+    if [ -z "$packaged" ]; then
+        sudo install -Dm755 "$ROOT/system/bluetooth-repair" "$SYS/bluetooth-repair"
+        sudo install -Dm644 "$d/unit" "$UNITS/korogame-bluetooth.service"
+        sudo install -Dm644 "$ROOT/system/50-korogame.rules" /etc/polkit-1/rules.d/50-korogame.rules
+        sudo install -Dm644 "$ROOT/system/korogame-bluetooth.conf" /etc/modprobe.d/korogame-bluetooth.conf
+    fi
+    if [ -s "$d/main.conf" ] && ! cmp -s "$c" "$d/main.conf"; then
+        sudo cp -n "$c" "$c.before-korogame"
+        sudo install -m644 "$d/main.conf" "$c"
+    fi
+    rm -r "$d"
+    sudo systemctl daemon-reload
+    sudo systemctl enable bluetooth.service
+    say "Waking the adapter up"
+    if sudo systemctl start korogame-bluetooth.service; then say "Bluetooth is ready"
+    else say "The settings are in place, but the adapter does not answer. Shut the computer down, switch its power supply off for ten seconds, and start it again"; fi
+}
+bluez_settings() { # main.conf: writes it with the settings for controllers
+    awk '
+        function rest() { for (k in want) if (home[k] == part && !done[k]) { print k " = " want[k]; done[k] = 1 } }
+        BEGIN { want["FastConnectable"] = "true"; want["JustWorksRepairing"] = "confirm"; want["AutoEnable"] = "true"
+                home["FastConnectable"] = home["JustWorksRepairing"] = "General"; home["AutoEnable"] = "Policy" }
+        /^[ \t]*\[/ { rest(); part = $0; gsub(/[][ \t]/, "", part); seen[part] = 1 }
+        { k = $0; sub(/^[ \t]*/, "", k); sub(/[ \t]*=.*/, "", k)
+          if ((k in want) && home[k] == part && $0 !~ /^[ \t]*#/) { if (!done[k]) print k " = " want[k]; done[k] = 1; next }
+          print }
+        END { rest(); for (k in want) if (!done[k]) { if (!seen[home[k]]++) print "[" home[k] "]"; print k " = " want[k] } }' "$1"
 }
 
 # ---------------------------------------------------------------- korogame
@@ -663,7 +751,7 @@ cmd_setup() {
     fi
     local want=(base-devel git clang lld python curl ffmpeg imagemagick udisks2 e2fsprogs libarchive
         sdl3 sdl2-compat libusb openal qt6-base qt6-multimedia qt6-svg libevdev libpulse libpcap wayland libxkbcommon fontconfig freetype2 libjpeg-turbo libpng libwebp lz4 zstd
-        libx11 libxext libxi libxrandr libxrender mesa vulkan-icd-loader systemd-libs dbus) missing=()
+        yt-dlp deno libx11 libxext libxi libxrandr libxrender mesa vulkan-icd-loader systemd-libs dbus) missing=()
     [ -n "$PACKAGED" ] || want+=(rust)
     mapfile -t missing < <(pacman -T "${want[@]}" || true)
     if [ ${#missing[@]} -gt 0 ] && [ -n "${missing[0]}" ]; then
@@ -672,11 +760,15 @@ cmd_setup() {
     fi
     cmd_storage
     cmd_app
+    (cmd_music) || say "No music player for now. Later: $0 music"
     # Without these Korogame still works, so a failure does not stop the rest.
     (cmd_xbox) || say "No Xbox 360 sounds and icons for now. Later: $0 xbox"
     cmd_install
     if [ "$(pad_state)" = refused ] || { [ "$(pad_state)" = none ] && ! pacman -Q xpadneo-dkms >/dev/null 2>&1; }; then
         (cmd_controller) || say "The controller driver was not installed. Later: $0 controller"
+    fi
+    if [ ! -f "$UNITS/korogame-bluetooth.service" ] && [ ! -f /etc/bluetooth/main.conf.before-korogame ]; then
+        (cmd_bluetooth) || say "Bluetooth was left as it is. Later: $0 bluetooth"
     fi
     if [ ! -f "$SESSION" ] && command -v kwin_wayland >/dev/null && ask "Add Korogame to the login screen, to play without the desktop?"; then
         (cmd_session) || say "Not added. Later: $0 session"
@@ -710,8 +802,6 @@ session_files() { # folder: writes the files there, for a look and for tests
 # Korogame alone on the screen, without the desktop. Made by korogame-build session.
 if [ -z "\${KOROGAME_SESSION:-}" ]; then
     export KOROGAME_SESSION=1
-    # Started from its entry in GRUB: the system's own start animation was already shown.
-    grep -qw korogame /proc/cmdline && export KOROGAME_NO_INTRO=1
     mkdir -p "\$HOME/.local/state"
     exec kwin_wayland --xwayland --no-lockscreen --exit-with-session "\$0" >"\$HOME/.local/state/korogame-session.log" 2>&1
 fi
@@ -787,13 +877,15 @@ EOF
 
 GRUB=/boot/grub
 grub_without() { sed '/^# --- korogame begin/,/^# --- korogame end/d' "$1"; }
+# Only Korogame's own start animation: no Plymouth, and none of the videos that this system may show at the start.
+NO_INTROS="plymouth.enable=0 koroarch.intro=0 systemd.mask=xbox-intro-video.service"
 # The first entry of a menu once more, as "Korogame": same kernel, same options, and one word for the login screen.
 grub_entry() {
-    awk '
+    awk -v more="$NO_INTROS" '
         !found && /^[ \t]*menuentry / { found = 1; print "# --- korogame begin"; print "menuentry \"Korogame\" --id korogame --class korogame {"; inside = 1; next }
         inside && /^[ \t]*}/ { print "}"; print "# --- korogame end"; exit }
         inside && /^[ \t]*(remember|savedefault)/ { next }   # the usual choice stays what it was
-        inside && /^[ \t]*linux/ { print $0 " korogame"; linux = 1; next }
+        inside && /^[ \t]*linux/ { print $0 " korogame " more; linux = 1; next }
         inside { print }
         END { if (!linux) exit 1 }' "$1"
 }
@@ -968,6 +1060,10 @@ Usage: ./korogame-build <command>
                      Microsoft's latest, or your own copy
   controller         install the driver for Xbox controllers over Bluetooth
                      (asks first; needs your administrator password)
+  bluetooth [remove] let Korogame wake the Bluetooth adapter up without a password,
+                     and settings for controllers
+                     (asks first; needs your administrator password)
+  music              build the music player (Kororythm's engine)
   steam              install the Steam program, for games that need it
                      (asks first; needs your administrator password)
   session [remove]   add Korogame to the login screen, to play without the desktop
@@ -985,7 +1081,7 @@ EOF
 }
 
 case "${1:-}" in
-    setup|folder|xbox|controller|storage|proton|latest|tools|pcsx2|duckstation|rpcs3|eden|mupen64plus|steam|session|grub|saves|app|install|uninstall|run|unmount) c="$1"; shift; "cmd_$c" "$@" ;;
+    setup|folder|xbox|controller|bluetooth|music|storage|proton|latest|tools|pcsx2|duckstation|rpcs3|eden|mupen64plus|steam|session|grub|saves|app|install|uninstall|run|unmount) c="$1"; shift; "cmd_$c" "$@" ;;
     ""|help|-h|--help) usage ;;
     *) usage >&2; die "there is no command \"$1\" in this version" ;;
 esac

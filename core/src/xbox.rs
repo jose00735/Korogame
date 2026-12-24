@@ -297,6 +297,35 @@ fn taken(store: &Store) -> Vec<String> {
     out
 }
 /// Takes everything out of the player's files and gives the skin in use its sounds, other skins only where they have none.
+/// The usual recording for every moment, from one import. `over`: also where there is one already.
+fn standard(sounds: &mut BTreeMap<String, String>, all: &[String], from: &str, over: bool) {
+    for (moment, names) in MOMENTS {
+        if !over && sounds.contains_key(moment) {
+            continue;
+        }
+        let fits = |n: &&str| all.iter().find(|p| p.starts_with(from) && p.ends_with(".wav") && p.to_lowercase().contains(*n));
+        if let Some(p) = names.iter().find_map(|n| fits(&n)) {
+            sounds.insert(moment.into(), p.clone());
+        }
+    }
+}
+/// The sounds as they are right after an import, for every skin.
+pub fn reset_sounds(store: &Store) -> io::Result<()> {
+    let mut all = taken(store);
+    all.sort();
+    let mut imports: Vec<String> = all.iter().filter_map(|p| Some(format!("firmware/{}/", p.strip_prefix("firmware/")?.split_once('/')?.0))).collect();
+    imports.dedup();
+    let mut c = chosen(store);
+    c.entry("metro".into()).or_default();
+    c.entry("blades".into()).or_default();
+    for sounds in c.values_mut() {
+        sounds.clear(); // without an import: the skins' own ones, or silence
+        for from in &imports {
+            standard(sounds, &all, from, false);
+        }
+    }
+    save(store, &c)
+}
 pub fn import(store: &Store, from: &Path, skin: &str) -> io::Result<String> {
     if Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
         return Err(io::Error::other("ffmpeg is missing: it is needed to read the Xbox's sounds"));
@@ -344,16 +373,7 @@ pub fn import(store: &Store, from: &Path, skin: &str) -> io::Result<String> {
     }
     let mut c = chosen(store);
     for s in ["metro", "blades", skin] {
-        let old = c.entry(s.to_string()).or_default();
-        for (moment, names) in MOMENTS {
-            if s != skin && old.contains_key(moment) {
-                continue;
-            }
-            let fits = |n: &&str| all.iter().find(|p| p.starts_with(&mine) && p.ends_with(".wav") && p.to_lowercase().contains(*n));
-            if let Some(p) = names.iter().find_map(|n| fits(&n)) {
-                old.insert(moment.into(), p.clone());
-            }
-        }
+        standard(c.entry(s.to_string()).or_default(), &all, &mine, s == skin);
     }
     save(store, &c)?;
     let locked = if t.locked.is_empty() { String::new() } else { format!(". {} encrypted files were left alone", t.locked.len()) };
@@ -362,6 +382,23 @@ pub fn import(store: &Store, from: &Path, skin: &str) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resets_sounds() {
+        let dir = std::env::temp_dir().join(format!("korogame-sounds-{}", std::process::id()));
+        let store = Store { fs: dir.clone(), data: dir.clone() };
+        let from = dir.join("original/firmware/Update/A.xex");
+        fs::create_dir_all(&from).unwrap();
+        for n in ["1-snd_pageleft.wav", "2-btn_back.wav"] {
+            fs::write(from.join(n), "x").unwrap();
+        }
+        fs::write(dir.join("original/sounds.json"), r#"{"metro":{"back":"other.wav","select":""},"mine":{"start":"own.wav"}}"#).unwrap();
+        reset_sounds(&store).unwrap();
+        let c = chosen(&store);
+        assert_eq!(c["metro"]["back"], "firmware/Update/A.xex/2-btn_back.wav");
+        assert!(!c["metro"].contains_key("select") && !c["mine"].contains_key("start"));
+        assert_eq!(c["mine"], c["blades"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
     fn sample() -> Vec<u8> {
         let mut b = b"XUIZ\0\0\0\x03\0\0\0\0\0\0\0\0\0\0\0\x0f\0\x01".to_vec();
         b.extend(b"\0\0\0\x04\0\0\0\0\x06a\\b.xu");

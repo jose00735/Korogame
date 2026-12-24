@@ -194,6 +194,21 @@ body.asleep *, body.asleep *::before, body.asleep *::after { animation-play-stat
 @keyframes word { from { opacity:0; transform:translateY(2vh) } to { opacity:1; transform:none } }
 @media (prefers-reduced-motion:reduce) { .orb i { opacity:0 } }
 
+/* music: the picture fills the screen, the names leave after a while */
+#player { position:fixed; inset:0; z-index:13; background:#000; color:#fff }
+#visual { position:absolute; inset:0; width:100%; height:100% }
+#now { position:absolute; left:7vh; right:7vh; bottom:11vh; display:flex; align-items:flex-end; gap:3vh; padding:2.4vh; background:#000a; transition:opacity .6s }
+#now img { width:22vh; height:22vh; object-fit:cover; flex:none }
+#now > div { flex:1; min-width:0 }
+#now h2 { font-size:2em; font-weight:300; line-height:1.2; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#now p { opacity:.85; min-height:1.35em } #now-note { color:#ffc9a0 } #now #now-note:empty { min-height:0 }
+#now-bar { height:.7vh; margin:1.2vh 0 .8vh; background:#fff4 } #now-bar i { display:block; height:100%; width:0; background:var(--accent) }
+#now-line { display:flex; gap:2em; align-items:center; font-size:.85em } #visual-name { margin-left:auto; opacity:.7 }
+.volume { width:12vh; height:.7vh; background:#fff4 } .volume i { display:block; height:100%; background:#fff }
+.calm #now { opacity:0 }
+body.tunes #hints { color:#fff; transition:opacity .6s } body.tunes.calm #hints { opacity:0 }
+#hints .now { max-width:52vh; overflow:hidden; opacity:.8 } #hints .now:empty { display:none } #hints .now i { font-style:normal; overflow:hidden; text-overflow:ellipsis } #hints .now b { background-color:#5a666c }
+
 /* writing with a controller */
 #board { position:fixed; z-index:30; right:7vh; bottom:9vh; width:96vh; display:grid; grid-template-columns:repeat(12,1fr); gap:.6vh; padding:1.6vh; background:#14181af2; color:#fff; border-top:.5vh solid var(--accent) }
 #board button { padding:.5em 0; text-align:center; background:#343d41 }

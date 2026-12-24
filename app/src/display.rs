@@ -75,7 +75,7 @@ pub struct Server {
 
 impl Server {
     /// Starts serving `client` on its own thread, until it disconnects.
-    pub fn start(client: UnixStream, formats: Formats, proxy: EventLoopProxy<Event>) -> io::Result<Server> {
+    pub fn start(client: UnixStream, formats: Formats, proxy: EventLoopProxy<Event>, number: u64) -> io::Result<Server> {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut display = Display::<Serve>::new().map_err(io::Error::other)?;
         let mut handle = display.handle();
@@ -83,7 +83,7 @@ impl Server {
         handle.create_global::<Serve, ZwpLinuxDmabufV1, _>(if formats.device.is_some() { 4 } else { 3 }, ());
         let gone = Arc::new(Gone::default());
         handle.insert_client(client, gone.clone())?;
-        let mut state = Serve { shared: shared.clone(), formats, proxy, attached: None, callbacks: vec![] };
+        let mut state = Serve { shared: shared.clone(), formats, proxy, number, attached: None, callbacks: vec![] };
         thread::spawn(move || {
             while !gone.0.load(std::sync::atomic::Ordering::Relaxed) {
                 let mut p = libc::pollfd { fd: display.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -118,6 +118,7 @@ struct Serve {
     shared: Arc<Mutex<Shared>>,
     formats: Formats,
     proxy: EventLoopProxy<Event>,
+    number: u64,
     /// Outer None: nothing attached since the last commit.
     attached: Option<Option<WlBuffer>>,
     callbacks: Vec<WlCallback>,
@@ -173,7 +174,7 @@ impl Dispatch<WlSurface, ()> for Serve {
                     }
                 }
                 drop(shared);
-                let _ = s.proxy.send_event(Event::Picture);
+                let _ = s.proxy.send_event(Event::Picture(s.number));
             }
             _ => {}
         }

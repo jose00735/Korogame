@@ -1,6 +1,6 @@
 # Korogame
 
-All my games on one screen: Windows games through Proton, and PlayStation 1, 2 and 3, Nintendo 64 and Switch games through emulators that draw inside Korogame's own window. Rust, with the interface in [Servo](https://servo.org).
+All my games on one screen: Windows games through Proton, and PlayStation 1, 2 and 3, Nintendo 64 and Switch games through emulators that draw inside Korogame's own window. Also a music player, for the Xbox button. In English and Spanish. Rust, with the interface in [Servo](https://servo.org).
 
 ## Install on Arch Linux
 
@@ -30,6 +30,8 @@ Without the package, `./korogame-build setup` does the same inside the project f
 | `./korogame-build steam` | installs the Steam program; asks first |
 | `./korogame-build xbox [zip or folder]` | downloads the latest Xbox 360 system update from Microsoft, or uses your copy, and takes the sounds, start sound, icons and buttons out |
 | `./korogame-build controller` | installs the driver xpadneo for Xbox controllers over Bluetooth; asks first |
+| `./korogame-build bluetooth` / `bluetooth remove` | lets Korogame wake the Bluetooth adapter up without a password, and settings for controllers; asks first |
+| `./korogame-build music` | builds the music player |
 | `./korogame-build session` / `session remove` | adds Korogame to the login screen, to play without the desktop; asks first |
 | `./korogame-build grub` / `grub remove` | adds Korogame to the start menu of the computer; shows the change and asks first |
 | `./korogame-build saves export [folder]` / `show <file>` / `import <file>` | all saved games in one zip file, and back |
@@ -37,15 +39,17 @@ Without the package, `./korogame-build setup` does the same inside the project f
 | `./korogame-build install` / `uninstall` | menu entry and icon, taken from your own Quake II |
 | `./korogame-build run [--window]` | starts Korogame |
 
-Needs clang, lld, cargo, curl, python and ImageMagick. Only `setup`, `controller`, `steam`, `session` and `grub` use root; mounting may ask for your password.
+Needs clang, lld, cargo, curl, python and ImageMagick. Only `setup`, `controller`, `bluetooth`, `steam`, `session` and `grub` use root; mounting may ask for your password.
 
 ## Cores and skins
 
 **Cores** (Start button, or System > Cores) downloads, patches and compiles what runs the games: Proton for PC, DuckStation for PlayStation, PCSX2 for PS2, RPCS3 for PS3, Mupen64Plus with GLideN64 for Nintendo 64, Eden for Switch. One is enough to begin. It opens by itself while there is none, shows all the output, and offers new versions. The full logs are in `build/*.log` and `umu/setup.log` in the image.
 
-**Skins** (X on the home screen, or System > Skins): Metro and Blades, or your own in `data/skins/`. How to make one: `ui/skins/README.md`. Menu sounds, icons and buttons come from your own Xbox 360 system update (`./korogame-build xbox`, `core/src/xbox.rs`); without it the menus are silent. System > Sounds sets the volume. The files stay on your computer and are never part of this project.
+**Skins** (X on the home screen, or System > Skins): Metro and Blades, or your own in `data/skins/`. How to make one: `ui/skins/README.md`. Menu sounds, icons and buttons come from your own Xbox 360 system update (`./korogame-build xbox`, `core/src/xbox.rs`); without it the menus are silent. System > Settings > Sounds sets the volume and brings the usual sounds back. The files stay on your computer and are never part of this project.
 
-**Platforms** (System > Platforms) hides what you do not use, such as PC. Nothing is deleted.
+**Language** (System > Settings > Language): English or Spanish, by default that of the system. The output of the builder stays in English.
+
+**Platforms** (System > Settings > Platforms) hides what you do not use, such as PC. Nothing is deleted.
 
 ## Files from your consoles
 
@@ -65,7 +69,11 @@ Korogame takes every controller for itself and gives games its own ones, one for
 
 The numbers at the bottom right are the players; each lights up while that controller is used. **System > Controllers** changes the order, lets a controller rumble, and has a test that shows every button, stick and trigger. A controller that falls asleep keeps its number.
 
-**System > Bluetooth** finds (when you ask it to), pairs, connects and forgets controllers, and **System > Wi-Fi** does the same with networks, both without a desktop. They talk to BlueZ and NetworkManager, which have to be installed; Wi-Fi passwords are kept only by NetworkManager. Networks that ask for a user name are not supported. Text is written with the controller on a keyboard on the screen.
+**System > Bluetooth** finds (when you ask it to), pairs, connects and forgets controllers, and **System > Wi-Fi** does the same with networks, both without a desktop. They talk to BlueZ and NetworkManager, which have to be installed; neither menu ever asks for a password of the system. Wi-Fi passwords are kept only by NetworkManager. Networks that ask for a user name are not supported. Text is written with the controller on a keyboard on the screen.
+
+**Add a controller** waits for the first new controller in pairing mode and does the rest: pairs, connects, starts over once with fresh keys when that fails, and checks that Linux really made a controller of it.
+
+**When the adapter stops answering**, Korogame repairs it by itself, or with *Repair Bluetooth*: `system/bluetooth-repair` switches the adapter's USB port off and on, and as a last step the USB controller behind it, if no keyboard, disk or other device hangs on that. It is a system service without any input, and a polkit rule lets the player at this computer start that one service without a password. Some adapters only come back after the computer's power supply was switched off for ten seconds; the menu says so. Known controllers connect faster after `korogame-build bluetooth` (BlueZ' `main.conf`).
 
 **Not recognised:** some Xbox One controllers (firmware 9.03) send a broken description over Bluetooth. They connect, but Linux ignores them (`unbalanced collection` in the kernel log). Korogame tells you, and `./korogame-build controller` fixes it.
 
@@ -83,7 +91,7 @@ Logs: `data/logs/<game>.log` in the image, and `.old.log` for the start before. 
 
 32-bit games run on the 64-bit graphics drivers (`PROTON_USE_WOW64=1`), because Arch has no 32-bit ones without multilib. Proton's own fixes need the plain Steam number in `GAMEID`.
 
-**Steam** (System > Steam): games that need it start Steam in the background and wait until you are signed in. Korogame adds a game's library to Steam's own list if it is missing there, because Steam otherwise reports its DLC as not installed; that needs one restart of Steam, and the old list stays as `libraryfolders.vdf.before-korogame`. Korogame then starts Proton the way Steam does, without umu, which would cut the connection to Steam. The environment and saved games stay the same.
+**Steam** (System > Settings > Steam): games that need it start Steam in the background and wait until you are signed in. Korogame adds a game's library to Steam's own list if it is missing there, because Steam otherwise reports its DLC as not installed; that needs one restart of Steam, and the old list stays as `libraryfolders.vdf.before-korogame`. Korogame then starts Proton the way Steam does, without umu, which would cut the connection to Steam. The environment and saved games stay the same.
 
 A game that hangs without a window blocks every later start of it. Its menu then shows **Stop game**.
 
@@ -93,11 +101,23 @@ Some copies bring an old `mf.dll` that crashes at the first video; Korogame uses
 
 The **Xbox button** (Esc on the keyboard for console games) pauses the game: its last picture stays, dims, and the menu comes over it. *Continue*, or the Xbox button from anywhere, goes back. *Korogame menu* (B) leaves the game paused and shows it first on Home.
 
-- **PC games** run in a systemd scope of their own, which Linux freezes as a whole (`cgroup.freeze`, `core/src/run.rs`). KWin brings the windows forward and gives the last picture (`app/src/desktop.rs`). A frozen game stays in memory, so only one can wait. When Korogame ends, even in a crash, a small guard process wakes the game.
-- **PlayStation 1 and 2 and Nintendo 64 games** make room for another one: the emulator writes the exact spot to its own file, and the game's menu then offers *Continue where you left*. Your own save states are not touched.
+**Several games can wait.** Starting another one asks whether to leave the paused games in the background or to quit them, and warns when the memory gets tight. Only two games of the same console cannot wait together: their emulator keeps its files for itself.
+
+- **PC games** run in a systemd scope of their own, which Linux freezes as a whole (`cgroup.freeze`, `core/src/run.rs`). KWin brings the windows forward and gives the last picture (`app/src/desktop.rs`). A frozen game stays in memory. When Korogame ends, even in a crash, a small guard process wakes the games.
+- **PlayStation 1 and 2 and Nintendo 64 games** make room for another one of the same console: the emulator writes the exact spot to its own file, and the game's menu then offers *Continue where you left*. Your own save states are not touched.
 - **PlayStation 3 and Switch games** can be paused, but their emulators cannot keep the exact spot. Korogame asks before it closes one for another game.
 - **Online games** with anti-cheat keep running behind the menu. *Proton settings > Pause behind the menu* changes that for each game.
 - While a PC game is in front, Korogame ignores the controller, except for the Xbox button.
+
+## Music
+
+The **Xbox button** opens the music player while no game is paused; with a paused game, its menu has *Music*. Music goes on behind games. A pauses, LB and RB change the song, left and right move in it, up and down set the volume, X changes the picture, Y opens the lists.
+
+- **Your music:** choose its folder in the player's menu. FLAC, MP3, and with ffmpeg also M4A, OGG, Opus, WAV and WMA; by song, artist, album or genre.
+- **YouTube:** search, or paste a link to a video or playlist. [yt-dlp](https://github.com/yt-dlp/yt-dlp) finds the sound of the video and only that is played, so there are no advertisements and no video. When it stops working, update yt-dlp.
+- **The pictures** are Windows Media Player's Battery.
+
+The engine and the pictures come from [Kororythm](https://github.com/jose00735/Kororythm-), fetched at a fixed commit and built as a program of its own (`music/`).
 
 ## Saved games
 
@@ -109,9 +129,9 @@ The **Xbox button** (Esc on the keyboard for console games) pauses the game: its
 
 ## Without the desktop
 
-`session` adds *Korogame* to the login screen: KWin with only Korogame in it. Closing Korogame leads back to the login screen. The storage image is then mounted when the computer starts, without a password. Messages: `~/.local/state/korogame-session.log`.
+`session` adds *Korogame* to the login screen: KWin with only Korogame in it. Closing Korogame leads back to the login screen. There Korogame always fills the screen. The storage image is then mounted when the computer starts, without a password. Messages: `~/.local/state/korogame-session.log`.
 
-`grub` adds an entry that starts the same system with one more word, `korogame`. A small service reads it before the login screen: it either signs you in or only selects the session, as you chose. The next start without that entry is a normal one.
+`grub` adds an entry that starts the same system with one more word, `korogame`. A small service reads it before the login screen: it either signs you in or only selects the session, as you chose. The next start without that entry is a normal one. The entry also switches Plymouth and other start videos off for that start: only Korogame's own start animation plays.
 
 ## Where things are
 
@@ -122,6 +142,9 @@ The **Xbox button** (Esc on the keyboard for console games) pauses the game: its
 | `ui/` | the interface; `ui/skins/` the built-in skins |
 | `pcsx2/frontend/` | what gets added to PCSX2: one folder and one line in its CMakeLists. `pcsx2/patches/*.patch` are applied too, if there are any |
 | `emulators/` | the same for the other emulators; `emulators/common/korogame.h` is how they talk to Korogame |
+| `music/` | the music player around Kororythm's engine |
+| `system/` | the Bluetooth repair service, its polkit rule and its test |
+| `tools/words.js` | lists texts without a Spanish translation in `ui/es.js` |
 | `tools/controller.py` | a pretended controller for those tests |
 | `tools/nested.sh` | tests in an invisible desktop; `KG_SOUND=1` also records the sound, `KG_STRICT=1` uses the real rules for screenshots |
 | `tools/radio.py` | pretended Bluetooth and Wi-Fi for those tests, so that they never touch the real radio |

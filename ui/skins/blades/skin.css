@@ -59,4 +59,5 @@ body { background:#b7bcc1 }
 .blade.right .edge { transform:scaleX(-1) }
 .blade span { position:absolute; transform-origin:0 0; transform:rotate(90deg) translateY(-50%); white-space:nowrap; font:3.519vh/4.63vh "Barlow",sans-serif; color:#111; pointer-events:auto; transition:top .46s,left .46s }
 body:not(.menu) #home:not([hidden]) ~ footer { position:fixed; left:calc(var(--from) + 11.852vh); right:calc(var(--to) + 5.556vh); bottom:4.259vh; color:#fff; font-size:2.593vh; padding:0; gap:2.407vh; text-shadow:0 0.185vh 0.278vh #0008 }
+body:not(.menu) #home:not([hidden]) ~ footer .key-F11 { display:none } /* no room for it */
 body:not(.menu) #home:not([hidden]) ~ footer .key-A { order:9; margin-left:auto; flex-direction:row-reverse }

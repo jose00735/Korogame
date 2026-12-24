@@ -36,6 +36,8 @@ pub fn show(store: &Store, sheet: &str, game: Option<&Game>) -> Res {
         ("settings", Some(g)) if g.platform == Platform::Pc => pc_settings(store, g),
         ("settings", Some(g)) => emulator_settings(store, g.platform, Some(g).filter(|_| console::own_settings(g.platform))),
         ("platforms", _) => Ok(platforms(store)),
+        ("sounds", _) => Ok(sounds(store)),
+        ("language", _) => Ok(json!({ "title": "Language", "lines": [], "rows": [choice("lang", "Language", store.ui().lang.as_deref().unwrap_or(""), &[("", "Automatic"), ("en", "English"), ("es", "Español")], "Automatic: the language of the system")] })),
         ("data", Some(g)) if g.platform == Platform::Pc => pc_data(store, g),
         ("data", Some(g)) if g.platform == Platform::Ps2 => ps2_data(store, g),
         ("data", Some(g)) => console_data(g),
@@ -59,6 +61,18 @@ pub fn set(store: &Store, sheet: &str, game: Option<&Game>, key: &str, value: &s
         ("settings", Some(g)) if g.platform == Platform::Pc => set_pc(store, g, key, value)?,
         ("settings", Some(g)) => set_emulator(store, g.platform, Some(g).filter(|_| console::own_settings(g.platform)), key, value)?,
         ("platforms", _) => set_platform(store, key, value)?,
+        ("sounds", _) if key == "volume" => {
+            let mut ui = store.ui();
+            ui.sound = value.parse().ok();
+            store.save_ui(&ui)?;
+            String::new()
+        }
+        ("language", _) => {
+            let mut ui = store.ui();
+            ui.lang = Some(value.to_string()).filter(|v| !v.is_empty());
+            store.save_ui(&ui)?;
+            String::new()
+        }
         ("data", Some(g)) if g.platform == Platform::Pc => do_pc_data(store, g, key)?,
         ("data", Some(g)) if g.platform == Platform::Ps2 => do_ps2_data(store, g, key, value)?,
         ("data", Some(g)) => do_console_data(store, g, key)?,
@@ -104,6 +118,14 @@ pub fn set(store: &Store, sheet: &str, game: Option<&Game>, key: &str, value: &s
     Ok(json!({ "note": note, "sheet": show(store, sheet, game)? }))
 }
 
+fn sounds(store: &Store) -> Value {
+    let volume = store.ui().sound.unwrap_or(2).to_string();
+    json!({ "title": "Sounds", "lines": [], "rows": [
+        choice("volume", "Menu sounds", &volume, &[("0", "Off"), ("1", "Quiet"), ("2", "On")], ""),
+        careful("reset", "Reset sounds to default", "The usual sound for every moment, in every skin"),
+    ] })
+}
+
 // ---- PC
 const ENVS: [(&str, &str, &[(&str, &str)], &str); 6] = [
     ("PROTON_USE_WOW64", "32-bit games", &[("", "Automatic"), ("1", "64-bit drivers"), ("0", "32-bit drivers")], "32-bit drivers need Arch's multilib packages"),
@@ -133,7 +155,7 @@ fn pc_settings(store: &Store, g: &Game) -> Res {
         open("log", "What happened at the last start", "The game's own log, with the known causes first"),
         file("exe", "Program", &shown, "exe", &g.path, "The file that starts the game"),
         text("args", "Start options", &m.args.join(" "), "Added after the program, for example -windowed"),
-        choice("steam", "Start through Steam", match m.steam { Some(true) => "1", Some(false) => "0", None => "" }, &[("", "When the game needs it"), ("1", "Always"), ("0", "Never")], "Steam must be installed and own the game: System > Steam"),
+        choice("steam", "Start through Steam", match m.steam { Some(true) => "1", Some(false) => "0", None => "" }, &[("", "When the game needs it"), ("1", "Always"), ("0", "Never")], "Steam must be installed and own the game: System > Settings > Steam"),
         choice("pause", "Pause behind the menu", match m.pause { Some(true) => "1", Some(false) => "0", None => "" }, &[("", "Automatic"), ("1", "Always"), ("0", "Never")], "The Xbox button freezes the game. Choose Never when it wakes up badly, or for online play"),
         choice("proton", "Proton version", m.proton.as_deref().unwrap_or(""), &versions, "More versions: System > Cores"),
         choice("cores", "Processor threads the game sees", cores, &[("", "All"), ("16", "16"), ("8", "8"), ("4", "4"), ("2", "2"), ("1", "1")], "Fewer helps old games that crash at the start"),

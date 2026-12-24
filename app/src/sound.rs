@@ -22,6 +22,10 @@ impl Default for Sounds {
     }
 }
 impl Sounds {
+    /// After the choice changed.
+    pub fn forget(&self) {
+        self.ready.lock().unwrap().clear();
+    }
     /// Chosen by the player, then from `data/original`, then the skin's own.
     pub fn play(&self, store: &Store, skin: &str, name: &str, volume: u8) {
         if volume == 0 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {

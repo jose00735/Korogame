@@ -12,6 +12,8 @@ objects = {}   # path: {interface: {property: Variant}}
 def say(*a): print(*a, flush=True)
 ADAPTER, PAD, BOX = "/org/bluez/hci0", "/org/bluez/hci0/dev_AA", "/org/bluez/hci0/dev_BB"
 NM = "org.freedesktop.NetworkManager"; ROOT = "/org/freedesktop/NetworkManager"
+# KG_NO_ADAPTER=1: it is lost until korogame-bluetooth.service starts. KG_NO_ADAPTER=2: that is not allowed either.
+lost = os.environ.get("KG_NO_ADAPTER", "")
 objects["/org/bluez"] = {"org.bluez.AgentManager1": {}}
 objects[ADAPTER] = {"org.bluez.Adapter1": {"Powered": V("b", True), "Discovering": V("b", False)}}
 def device(name, icon, rssi): return {"org.bluez.Device1": {"Name": V("s", name), "Alias": V("s", name), "Icon": V("s", icon), "Paired": V("b", False), "Connected": V("b", False), "Trusted": V("b", False), "RSSI": V("n", rssi)}}
@@ -26,6 +28,9 @@ def state(n, why=0): objects["/dev/1"][NM + ".Device"].update(State=V("u", n), S
 def later(ms, f): GLib.timeout_add(ms, lambda: f() and False)
 def error(inv, name, text): inv.return_dbus_error(name, text)
 
+def found_again():
+    global lost
+    lost = ""
 def call(c, sender, path, iface, method, args, inv):
     a = args.unpack(); ok = lambda sig=None, v=None: inv.return_value(V(sig, v) if sig else None)
     if iface == "org.freedesktop.DBus.Properties":
@@ -34,13 +39,18 @@ def call(c, sender, path, iface, method, args, inv):
         if method == "Get": return ok("(v)", (o[a[0]][a[1]],)) if a[1] in o.get(a[0], {}) else error(inv, "org.freedesktop.DBus.Error.UnknownProperty", a[1])
         o[a[0]][a[1]] = args.get_child_value(2).get_variant(); say("set", path, a[1], a[2]); return ok()
     say(method, path, a if method not in ("AddAndActivateConnection",) else sorted(a[0]))
-    if method == "GetManagedObjects": return ok("(a{oa{sa{sv}}})", ({p: i for p, i in objects.items() if p.startswith(ADAPTER)},))
+    if method == "GetManagedObjects": return ok("(a{oa{sa{sv}}})", ({p: i for p, i in objects.items() if p.startswith(ADAPTER) and not lost},))
+    if method == "StartUnit":
+        if lost == "2": return error(inv, "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired", "Interactive authentication required.")
+        later(4000, found_again); return ok("(o)", ("/job/1",))
     if method == "RegisterAgent": agent[:] = [sender, a[0]]; return ok()
     if method == "StartDiscovery":
         def found(): objects.setdefault(PAD, device("Xbox Wireless Controller", "input-gaming", -50)); objects.setdefault(BOX, device("Loud Speaker", "audio-card", -40))
         later(1000, found); return ok()
     if method == "RemoveDevice": objects.pop(a[0]); return ok()
     if method == "Pair":
+        tries["pair"] = tries.get("pair", 0) + 1
+        if tries["pair"] == 1: return error(inv, "org.bluez.Error.AuthenticationFailed", "Authentication Failed") # old keys
         def answered(con, r):
             try: con.call_finish(r); objects[path]["org.bluez.Device1"]["Paired"] = V("b", True); ok()
             except GLib.Error as e: say("refused", e.message); error(inv, "org.bluez.Error.AuthenticationRejected", "no")
@@ -68,6 +78,7 @@ def call(c, sender, path, iface, method, args, inv):
 
 M = {"org.bluez.AgentManager1": 'RegisterAgent:os: RequestDefaultAgent:o:', "org.bluez.Adapter1": "StartDiscovery:: StopDiscovery:: RemoveDevice:o:",
      "org.bluez.Device1": "Pair:: Connect:: Disconnect::", "org.freedesktop.DBus.ObjectManager": "GetManagedObjects::a{oa{sa{sv}}}",
+     "org.freedesktop.systemd1.Manager": "StartUnit:ss:o",
      NM: "GetDevices::ao ActivateConnection:ooo:o AddAndActivateConnection:a{sa{sv}}oo:oo", NM + ".Device": "Disconnect::", NM + ".Device.Wireless": "GetAllAccessPoints::ao RequestScan:a{sv}:",
      NM + ".AccessPoint": "", NM + ".Settings": "ListConnections::ao", NM + ".Settings.Connection": "GetSettings::a{sa{sv}} Delete::",
      "org.freedesktop.DBus.Properties": "Get:ss:v Set:ssv: GetAll:s:a{sv}"}
@@ -85,6 +96,6 @@ def types(s):
     return out
 info = {i.name: i for i in Gio.DBusNodeInfo.new_for_xml("<node>" + "".join(node(*x) for x in M.items()) + "</node>").interfaces}
 # Every path answers every interface: enough here, and new devices need no registration.
-for p in ["/", "/org/bluez", ADAPTER, PAD, BOX, ROOT, "/dev/1", "/ap/1", "/ap/2", "/ap/3", ROOT + "/Settings"] + ["/set/%d" % n for n in range(1, 9)]: [bus.register_object(p, i, call, None, None) for i in info.values()]
-for name in ("org.bluez", NM): Gio.bus_own_name_on_connection(bus, name, 0, None, lambda *a: sys.exit("name lost"))
+for p in ["/", "/org/freedesktop/systemd1", "/org/bluez", ADAPTER, PAD, BOX, ROOT, "/dev/1", "/ap/1", "/ap/2", "/ap/3", ROOT + "/Settings"] + ["/set/%d" % n for n in range(1, 9)]: [bus.register_object(p, i, call, None, None) for i in info.values()]
+for name in ("org.bluez", "org.freedesktop.systemd1", NM): Gio.bus_own_name_on_connection(bus, name, 0, None, lambda *a: sys.exit("name lost"))
 say("ready"); GLib.MainLoop().run()

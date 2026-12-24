@@ -256,22 +256,29 @@ pub fn freeze(store: &Store, id: &str, on: bool) -> io::Result<()> {
             return Err(e);
         }
     }
-    guard(on.then_some(&groups));
+    guard(id, on.then_some(groups));
     Ok(())
 }
-/// A small shell that waits for the end of Korogame, however that comes, and then wakes the game.
-fn guard(groups: Option<&Vec<PathBuf>>) {
+/// A small shell that waits for the end of Korogame, however that comes, and then wakes the games that are paused.
+fn guard(id: &str, groups: Option<Vec<PathBuf>>) {
     use std::os::unix::process::CommandExt;
-    static GUARD: std::sync::Mutex<Option<Child>> = std::sync::Mutex::new(None);
+    type Paused = std::collections::BTreeMap<String, Vec<PathBuf>>;
+    static GUARD: std::sync::Mutex<(Option<Child>, Paused)> = std::sync::Mutex::new((None, Paused::new()));
     let mut now = GUARD.lock().unwrap();
-    if let Some(mut old) = now.take() {
-        drop(old.stdin.take());
-        let _ = old.wait();
+    match groups {
+        Some(g) => drop(now.1.insert(id.to_string(), g)),
+        None => drop(now.1.remove(id)),
     }
-    if let Some(groups) = groups {
+    now.1.retain(|_, g| g.iter().any(|g| g.exists()));
+    // The new one starts before the old one ends. An old one that ends wakes all it knew, so it is killed instead.
+    let new = (!now.1.is_empty()).then(|| {
         let mut c = Command::new("sh");
-        c.args(["-c", r#"read -r x; for g; do [ -e "$g/cgroup.freeze" ] && echo 0 >"$g/cgroup.freeze"; done"#, "korogame-guard"]).args(groups);
-        *now = c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().ok();
+        c.args(["-c", r#"read -r x; for g; do [ -e "$g/cgroup.freeze" ] && echo 0 >"$g/cgroup.freeze"; done"#, "korogame-guard"]).args(now.1.values().flatten());
+        c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().ok()
+    });
+    if let Some(mut old) = std::mem::replace(&mut now.0, new.flatten()) {
+        let _ = old.kill();
+        let _ = old.wait();
     }
 }
 /// Nothing may stay frozen without Korogame: also after a crash.
@@ -467,7 +474,7 @@ pub fn advice(store: &Store, game: &Game, meta: &Meta) -> Advice {
             text.push("Protected by Steam: Korogame starts it through the Steam program".into());
         } else {
             confidence = 0;
-            text.push("Protected by Steam: install the Steam program in System > Steam".into());
+            text.push("Protected by Steam: install the Steam program in System > Settings > Steam".into());
         }
     }
     if text.is_empty() {
@@ -502,6 +509,41 @@ mod tests {
         assert_eq!(group_of(&s, "0::/user.slice/app-firefox.scope\n"), None);
         let other = Store { fs: "/a".into(), data: "/b/data".into() };
         assert_eq!(group_of(&other, &format!("0::/{unit}\n")), None);
+    }
+    #[test]
+    fn keeps_several_games_paused() {
+        let dir = std::env::temp_dir().join(format!("korogame-several-{}", std::process::id()));
+        let s = Store { fs: dir.clone(), data: dir.join("data") };
+        if user_runtime().is_none() {
+            return;
+        }
+        let ids = ["pc-one", "pc-two"];
+        let mut children = ids.map(|id| {
+            let mut c = Command::new("sleep");
+            c.arg("30").env("WINEPREFIX", prefix(&s, id));
+            in_group(&s, id, c).spawn().unwrap()
+        });
+        let group = |c: &Child| group_of(&s, &fs::read_to_string(format!("/proc/{}/cgroup", c.id())).unwrap_or_default());
+        for _ in 0..100 {
+            if children.iter().all(|c| group(c).is_some()) && ids.iter().all(|id| !numbers(&s, id).is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let events = [0, 1].map(|i| group(&children[i]).unwrap().join("cgroup.events"));
+        let frozen = || {
+            std::thread::sleep(Duration::from_millis(150));
+            [0, 1].map(|i| fs::read_to_string(&events[i]).unwrap_or_default().contains("frozen 1"))
+        };
+        freeze(&s, ids[0], true).unwrap();
+        freeze(&s, ids[1], true).unwrap();
+        let both = frozen();
+        freeze(&s, ids[1], false).unwrap();
+        let first = frozen();
+        thaw_all(&s);
+        ids.iter().for_each(|id| stop(&s, id));
+        children.iter_mut().for_each(|c| drop(c.wait()));
+        assert_eq!((both, first), ([true, true], [true, false]));
     }
     #[test]
     fn freezes_and_thaws() {

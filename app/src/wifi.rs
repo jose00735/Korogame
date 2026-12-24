@@ -110,7 +110,7 @@ impl Wifi {
     pub fn sheet(&self) -> Json {
         self.read().unwrap_or_else(|e| {
             eprintln!("wifi: {e}");
-            json!({ "title": "Wi-Fi", "lines": ["NetworkManager is not running, so Korogame cannot change the network"], "rows": [action("service", "Start it", "The system may ask for a password")], "live": true })
+            json!({ "title": "Wi-Fi", "lines": ["NetworkManager is not running, so Korogame cannot change the network"], "rows": [action("service", "Start it", "")], "live": true })
         })
     }
     fn read(&self) -> zbus::Result<Json> {
@@ -170,8 +170,8 @@ impl Wifi {
 
     pub fn set(&self, key: &str, value: &str) -> io::Result<String> {
         if key == "service" {
-            let done = std::process::Command::new("systemctl").args(["start", "NetworkManager.service"]).status()?;
-            return if done.success() { Ok("Started".into()) } else { Err(other("it could not be started: is the package networkmanager installed?")) };
+            let done = std::process::Command::new("systemctl").args(["--no-ask-password", "start", "NetworkManager.service"]).status()?;
+            return if done.success() { Ok("Started".into()) } else { Err(other("it could not be started. In a terminal: sudo systemctl enable --now NetworkManager")) };
         }
         let bus = self.bus().map_err(other)?;
         let nm = Proxy::new(&bus, NM, ROOT, NM).map_err(other)?;
