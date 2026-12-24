@@ -1,0 +1,776 @@
+#!/usr/bin/env bash
+# Korogame builder: fetches, patches and compiles everything Korogame needs.
+# Runs without root, except for "setup", "controller", "steam", "session" and "grub", which ask first.
+# Everything else it creates stays inside this project folder, or, when installed as a package,
+# in the folder that "korogame-build folder" shows.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+# The package has only the finished program next to this script.
+FOLDER_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/korogame/folder"
+if [ -f "$ROOT/Cargo.toml" ]; then
+    PACKAGED="" HOME_DIR="$ROOT"
+else
+    PACKAGED=1 HOME_DIR="$(cat "$FOLDER_FILE" 2>/dev/null || echo "${XDG_DATA_HOME:-$HOME/.local/share}/korogame")"
+fi
+program() { if [ -n "$PACKAGED" ]; then echo "$ROOT/korogame"; else echo "$FS/bin/korogame"; fi; }
+CACHE="$HOME_DIR/cache"
+IMG="$HOME_DIR/storage/korogame.img"
+IMG_SIZE="${KOROGAME_IMG_SIZE:-150G}"
+LABEL=KOROGAME
+JOBS="${JOBS:-$(( $(nproc) > 4 ? $(nproc) - 4 : 1 ))}"
+PROTON="${KOROGAME_PROTON:-GE-Proton11-19}"
+UMU="${KOROGAME_UMU:-1.4.4}"
+GH=https://github.com
+
+say()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
+die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+# With KOROGAME_VERBOSE=1 every line of output is shown as well as logged.
+if [ -n "${KOROGAME_VERBOSE:-}" ]; then
+    GITQ=--progress NINJA=(ninja -v) PIPQ=
+    logged() { local log="$1"; shift; "$@" 2>&1 | tee -a "$log"; }
+else
+    GITQ=-q NINJA=(ninja) PIPQ=-q
+    logged() { local log="$1"; shift; "$@" >>"$log" 2>&1; }
+fi
+need() { command -v "$1" >/dev/null || die "'$1' is missing"; }
+
+# Download to the cache. The final name only ever holds a complete file.
+fetch() { # url name
+    [ -s "$CACHE/$2" ] && return
+    mkdir -p "$CACHE"
+    curl -fL --retry 5 -C - --progress-bar -o "$CACHE/$2.part" "$1"
+    mv "$CACHE/$2.part" "$CACHE/$2"
+}
+
+# ---------------------------------------------------------------- storage
+# DATA is NTFS and refuses names such as "c:", which every Proton environment
+# contains, so those (and the builds) live in an ext4 image stored on DATA.
+loop_dev() { losetup -nO NAME -j "$IMG" | head -1 | tr -d ' '; }
+
+mount_storage() {
+    # For quick trial builds elsewhere, e.g. in memory.
+    if [ -n "${KOROGAME_FS:-}" ]; then FS="$KOROGAME_FS"; mkdir -p "$FS"; return; fi
+    need udisksctl
+    [ -f "$IMG" ] || die "no storage image yet, run: $0 storage"
+    local dev; dev="$(loop_dev)"
+    if [ -z "$dev" ]; then
+        udisksctl loop-setup -f "$IMG" >/dev/null
+        dev="$(loop_dev)"
+    fi
+    local i
+    for i in 1 2 3 4 5 6; do   # the desktop may mount it by itself
+        FS="$(findmnt -nfo TARGET -S "$dev" || true)"
+        [ -n "$FS" ] && break
+        udisksctl mount -b "$dev" >/dev/null 2>&1 || sleep 0.5
+    done
+    [ -n "$FS" ] || die "could not mount $IMG"
+    [ -w "$FS" ] || die "$FS is not writable"
+}
+
+# One build at a time, also after Korogame was closed in the middle of one.
+lock() {
+    exec 9>"$FS/.build.lock"
+    flock -n 9 || die "another build is still running, try again in a moment"
+}
+
+# Where a package keeps the storage image: it can grow large, so any disk will do.
+cmd_folder() {
+    [ -n "$PACKAGED" ] || die "this copy keeps everything in its own folder, $ROOT"
+    if [ -z "${1:-}" ]; then echo "$HOME_DIR"; return; fi
+    mkdir -p "$1" "$(dirname "$FOLDER_FILE")"
+    [ -w "$1" ] || die "$1 is not writable"
+    HOME_DIR="$(cd "$1" && pwd)"; CACHE="$HOME_DIR/cache"; IMG="$HOME_DIR/storage/korogame.img"
+    echo "$HOME_DIR" >"$FOLDER_FILE"
+    say "Korogame keeps its data in $HOME_DIR$([ -f "$IMG" ] && echo " and uses the storage that is already there")"
+}
+
+cmd_storage() {
+    if [ ! -f "$IMG" ]; then
+        need mkfs.ext4
+        say "Creating the $IMG_SIZE storage image (slow on a hard disk)"
+        mkdir -p "$HOME_DIR/storage"
+        rm -f "$IMG.new"
+        truncate -s "$IMG_SIZE" "$IMG.new"
+        mkfs.ext4 -q -F -m 0 -L "$LABEL" -E "root_owner=$(id -u):$(id -g)" "$IMG.new"
+        mv "$IMG.new" "$IMG"
+    fi
+    mount_storage
+    say "Storage: $FS ($(df -h --output=avail "$FS" | tail -1 | tr -d ' ') free)"
+}
+
+cmd_unmount() {
+    local dev; dev="$(loop_dev)"
+    [ -n "$dev" ] || { say "Storage is not mounted"; return; }
+    udisksctl unmount -b "$dev" || true
+    udisksctl loop-delete -b "$dev"
+}
+
+# ---------------------------------------------------------------- proton
+proton_latest() {
+    curl -fsSL https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1
+}
+cmd_latest() { echo "pc $(proton_latest)"; echo "ps2 $(pcsx2_latest stable)"; }
+
+cmd_proton() {
+    local a
+    mount_storage
+    for a in "$@"; do
+        case "$a" in
+            --clean) CLEAN=1 ;;
+            latest) PROTON="$(proton_latest)"; [ -n "$PROTON" ] || die "could not find the newest Proton" ;;
+            *) PROTON="$a" ;;
+        esac
+    done
+    lock
+    [ -z "${CLEAN:-}" ] || rm -rf "${FS:?}/proton/$PROTON" "${FS:?}/umu/$UMU"
+    local rel="$GH/GloriousEggroll/proton-ge-custom/releases/download/$PROTON"
+    mkdir -p "$FS/proton" "$FS/umu"
+    if [ ! -x "$FS/proton/$PROTON/proton" ]; then
+        say "Proton: $PROTON"
+        fetch "$rel/$PROTON-x86_64.sha512sum" "$PROTON-x86_64.sha512sum"
+        fetch "$rel/$PROTON-x86_64.tar.gz" "$PROTON-x86_64.tar.gz"
+        (cd "$CACHE" && sha512sum -c "$PROTON-x86_64.sha512sum") || die "Proton checksum mismatch"
+        rm -rf "$FS/proton/.new"; mkdir "$FS/proton/.new"
+        say "Unpacking Proton"
+        tar -xzf "$CACHE/$PROTON-x86_64.tar.gz" -C "$FS/proton/.new"
+        local top; top="$(dirname "$(find "$FS/proton/.new" -maxdepth 2 -name proton -type f | head -1)")"
+        [ -x "$top/proton" ] || die "unexpected Proton archive layout"
+        rm -rf "${FS:?}/proton/$PROTON"
+        mv "$top" "$FS/proton/$PROTON"
+        rm -rf "$FS/proton/.new"
+    fi
+    if [ ! -x "$FS/umu/$UMU/umu-run" ]; then
+        say "umu-launcher: $UMU"
+        local f="umu-launcher-$UMU-zipapp.tar" want
+        fetch "$GH/Open-Wine-Components/umu-launcher/releases/download/$UMU/$f" "$f"
+        want="$(curl -fsSL "https://api.github.com/repos/Open-Wine-Components/umu-launcher/releases/tags/$UMU" |
+            python3 -Ic 'import json,sys
+for a in json.load(sys.stdin)["assets"]:
+    if a["name"] == sys.argv[1]: print((a.get("digest") or "").removeprefix("sha256:"))' "$f")"
+        [ -n "$want" ] || die "GitHub lists no checksum for $f"
+        echo "$want  $CACHE/$f" | sha256sum -c - || die "umu checksum mismatch"
+        rm -rf "$FS/umu/.new"; mkdir "$FS/umu/.new"
+        tar -xf "$CACHE/$f" -C "$FS/umu/.new"
+        local run; run="$(find "$FS/umu/.new" -name umu-run -type f | head -1)"
+        [ -n "$run" ] || die "unexpected umu archive layout"
+        chmod +x "$run"
+        rm -rf "${FS:?}/umu/$UMU"
+        mv "$(dirname "$run")" "$FS/umu/$UMU"
+        rm -rf "$FS/umu/.new"
+    fi
+    ln -sfn "$PROTON" "$FS/proton/current"
+    ln -sfn "$UMU" "$FS/umu/current"
+    # umu downloads its runtime on first use. Do it now, not when a game starts.
+    if ! ls -d "$FS"/umu/data/umu/steamrt*/*_platform_* >/dev/null 2>&1; then
+        say "Game runtime (one download)"
+        mkdir -p "$FS/data/prefixes/default"
+        : >"$FS/umu/setup.log"
+        local try
+        for try in 1 2 3; do
+            [ $try = 1 ] || say "The download broke off, trying again ($try of 3)"
+            logged "$FS/umu/setup.log" env -u DISPLAY -u WAYLAND_DISPLAY XDG_DATA_HOME="$FS/umu/data" WINEPREFIX="$FS/data/prefixes/default" \
+                GAMEID=umu-default PROTONPATH="$FS/proton/$PROTON" "$FS/umu/current/umu-run" wineboot -u 9>&- || true # Wine stays a while: it must not keep the lock
+            # umu may report success without its runtime, so look for the files.
+            ! ls -d "$FS"/umu/data/umu/steamrt*/*_platform_* >/dev/null 2>&1 || break
+        done
+        ls -d "$FS"/umu/data/umu/steamrt*/*_platform_* >/dev/null 2>&1 || die "the game runtime could not be downloaded. Check the connection and build again"
+    fi
+    say "Proton ready"
+}
+
+# ---------------------------------------------------------------- tools
+cmd_tools() {
+    mount_storage
+    if [ ! -x "$FS/tools/bin/ninja" ] || [ ! -x "$FS/tools/bin/cmake" ]; then
+        say "Build tools (cmake, ninja)"
+        python3 -m venv "$FS/tools"
+        "$FS/tools/bin/pip" $PIPQ install 'cmake>=3.31,<5' ninja
+    fi
+    export PATH="$FS/tools/bin:$PATH"
+}
+
+cmk() { # source build-name options...
+    local src="$1" b="$FS/build/$2"; shift 2
+    say "Compiling $(basename "$b")"
+    : >"$b.log"
+    logged "$b.log" cmake -S "$src" -B "$b" -GNinja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH="$DEPS" -DCMAKE_INSTALL_PREFIX="$DEPS" -DCMAKE_INSTALL_LIBDIR=lib "$@" &&
+    logged "$b.log" "${NINJA[@]}" -C "$b" -j "$JOBS" install || { tail -30 "$b.log"; die "$2 failed, see $b.log"; }
+}
+
+# Clone one exact tag (or commit) into the storage image.
+src() { # url ref name
+    local d="$FS/src/$3"
+    [ "$(cat "$d/.korogame-ref" 2>/dev/null)" = "$2" ] && return
+    rm -rf "$d"; mkdir -p "$d"
+    git -C "$d" init -q
+    git -C "$d" fetch $GITQ --depth 1 "$1" "$2"
+    git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    git -C "$d" submodule $([ $GITQ = -q ] && echo -q) update --init --recursive --depth 1
+    echo "$2" >"$d/.korogame-ref"
+}
+
+# The few PCSX2 libraries Arch does not install by default.
+# Versions come from the PCSX2 release itself. Argument: its source folder.
+build_deps() {
+    local list="$1/.github/workflows/scripts/linux/build-dependencies-qt.sh" v
+    pin() { v="$(sed -n "s/^$1=//p" "$list")"; [ -n "$v" ] || die "PCSX2 no longer lists a version for $1"; echo "$v"; }
+    local vg svg ryml bt
+    vg="$(pin PLUTOVG)"; svg="$(pin PLUTOSVG)"; ryml="$(pin RAPIDYAML)"; bt="$(pin LIBBACKTRACE)"
+    DEPS="$FS/deps/$vg-$svg-$ryml-${bt:0:8}"
+    [ -f "$DEPS/.done" ] && return
+    say "PCSX2 libraries"
+    mkdir -p "$FS/build" "$DEPS"
+    src $GH/sammycage/plutovg   "v$vg" plutovg
+    src $GH/sammycage/plutosvg  "v$svg" plutosvg
+    src $GH/biojppm/rapidyaml   "v$ryml" rapidyaml
+    src $GH/KDE/extra-cmake-modules v6.20.0 ecm
+    src $GH/ianlancetaylor/libbacktrace "$bt" libbacktrace
+    cmk "$FS/src/plutovg"   plutovg   -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DPLUTOVG_BUILD_EXAMPLES=OFF
+    cmk "$FS/src/plutosvg"  plutosvg  -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DPLUTOSVG_ENABLE_FREETYPE=ON -DPLUTOSVG_BUILD_EXAMPLES=OFF
+    cmk "$FS/src/rapidyaml" rapidyaml -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+    cmk "$FS/src/ecm"       ecm       -DBUILD_TESTING=OFF -DBUILD_DOC=OFF
+    say "Compiling libbacktrace"
+    : >"$FS/build/libbacktrace.log"
+    logged "$FS/build/libbacktrace.log" bash -c 'cd "$1" && ./configure --prefix="$2" --with-pic && make -j "$3" install' - "$FS/src/libbacktrace" "$DEPS" "$JOBS" || die "libbacktrace failed, see $FS/build/libbacktrace.log"
+    touch "$DEPS/.done"
+}
+
+# ---------------------------------------------------------------- pcsx2
+# Stable PCSX2 releases have an even minor number; odd ones are nightlies.
+pcsx2_latest() {
+    git ls-remote --tags --refs $GH/PCSX2/pcsx2 'v[0-9]*' | sed 's|.*/||' | sort -V |
+        awk -F. -v n="${1:-stable}" 'n == "nightly" || $2 % 2 == 0' | tail -1
+}
+
+cmd_pcsx2() {
+    local ver=stable a
+    for a in "$@"; do if [ "$a" = --clean ]; then CLEAN=1; else ver="$a"; fi; done
+    case "$ver" in stable|nightly) ver="$(pcsx2_latest "$ver")" ;; esac
+    [ -n "$ver" ] || die "could not find a PCSX2 release"
+    mount_storage
+    lock
+    cmd_tools
+    say "Downloading PCSX2 $ver"
+    src $GH/PCSX2/pcsx2 "$ver" "pcsx2-$ver"
+    build_deps "$FS/src/pcsx2-$ver"
+    local s="$FS/src/pcsx2-$ver" b="$FS/build/pcsx2-$ver" out="$FS/pcsx2/$ver" p
+    [ -z "${CLEAN:-}" ] || rm -rf "${FS:?}/build/pcsx2-$ver"
+    say "Patching PCSX2 for Korogame"
+    git -C "$s" checkout -q -- .
+    for p in "$ROOT"/pcsx2/patches/*.patch; do
+        [ -e "$p" ] || continue
+        echo "patch: $(basename "$p")"
+        git -C "$s" apply --whitespace=nowarn "$p" || die "$(basename "$p") does not fit PCSX2 $ver; the installed version is untouched"
+    done
+    rm -rf "$s/pcsx2-korogame"; cp -r "$ROOT/pcsx2/frontend" "$s/pcsx2-korogame"
+    echo "add_subdirectory(pcsx2-korogame)" >>"$s/CMakeLists.txt"
+    echo "added: $(cd "$s" && ls -d pcsx2-korogame/* | tr '\n' ' ')and 1 line in CMakeLists.txt"
+    say "Compiling PCSX2 $ver"
+    mkdir -p "$FS/build"; : >"$b.log"
+    # FFmpeg is only for video recording, and Arch's can be too new for a stable
+    # release: use the headers that come with PCSX2 when it has them.
+    local extra=()
+    [ -d "$s/3rdparty/ffmpeg/include" ] && extra+=(-DCMAKE_DISABLE_FIND_PACKAGE_FFMPEG=ON)
+    logged "$b.log" cmake -S "$s" -B "$b" -GNinja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+        -DCMAKE_EXE_LINKER_FLAGS_INIT=-fuse-ld=lld -DCMAKE_PREFIX_PATH="$DEPS" \
+        "${extra[@]}" -DENABLE_QT_UI=OFF -DENABLE_TESTS=OFF -DX11_API=ON -DWAYLAND_API=ON ||
+        { tail -30 "$b.log"; die "configuring failed, see $b.log"; }
+    logged "$b.log" "${NINJA[@]}" -C "$b" -j "$JOBS" pcsx2-korogame || { tail -40 "$b.log"; die "compiling failed, see $b.log"; }
+    rm -rf "$out.new"; mkdir -p "$out.new"
+    cp "$(find "$b" -name pcsx2-korogame -type f -perm -u+x | head -1)" "$out.new/"
+    cp -r "$s/bin/resources" "$out.new/"
+    # Widescreen and other game patches are published apart from the program.
+    curl -fsSL --retry 3 -o "$out.new/resources/patches.zip" $GH/PCSX2/pcsx2_patches/releases/latest/download/patches.zip ||
+        say "Game patches could not be downloaded; games still work without them"
+    "$out.new/pcsx2-korogame" --version || die "the new build does not start; the installed version is untouched"
+    rm -rf "$out"; mv "$out.new" "$out"
+    ln -sfn "$ver" "$FS/pcsx2/current"      # older builds stay, for going back
+    say "PCSX2 $ver installed"
+}
+
+# ---------------------------------------------------------------- korogame
+APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+
+cmd_app() {
+    if [ -n "$PACKAGED" ]; then say "Korogame itself comes with the package"; return; fi
+    mount_storage
+    say "Korogame"
+    CARGO_HOME="$FS/cargo-home" CARGO_TARGET_DIR="$FS/cargo-target" \
+        cargo build --release --locked -p korogame -j "$JOBS" --manifest-path "$ROOT/Cargo.toml"
+    mkdir -p "$FS/bin"
+    install -m755 "$FS/cargo-target/release/korogame" "$FS/bin/korogame.new"
+    mv "$FS/bin/korogame.new" "$FS/bin/korogame"
+    screen_permission
+}
+# KWin gives the picture of a window only to programs that a menu file names: for the moment when a game is paused.
+screen_permission() {
+    mkdir -p "$APPS"
+    cat >"$APPS/korogame-screen.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Korogame (picture of a paused game)
+Exec=$FS/bin/korogame
+NoDisplay=true
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+EOF
+    kbuildsycoca6 >/dev/null 2>&1 || true
+}
+
+# Menu entry and icon. The icon comes from your own Quake II and is not part of the project.
+cmd_install() {
+    mount_storage
+    [ -x "$(program)" ] || cmd_app
+    local ico="${1:-}" tmp
+    [ -n "$ico" ] || ico="$(python3 -Ic 'import json,sys
+for d in json.load(open(sys.argv[1])).get("steam", []): print(d + "/steamapps/common/Quake 2/Q2.ico")' "$FS/data/sources.json" 2>/dev/null |
+        while read -r f; do [ -f "$f" ] && echo "$f" && break; done || true)"
+    mkdir -p "$APPS" "$ICONS/256x256/apps"
+    if [ -f "$ico" ]; then
+        need magick
+        tmp="$(mktemp -d)"
+        magick "$ico" "$tmp/i.png"
+        # An .ico holds several sizes: keep the largest, with crisp pixels.
+        magick "$(ls -S "$tmp"/i*.png | head -1)" -filter point -resize 256x256 "$ICONS/256x256/apps/korogame.png"
+        rm -r "$tmp"
+    else
+        say "Quake II was not found, so the plain icon is used. Give its path: $0 install /path/to/Q2.ico"
+    fi
+    if [ -n "$PACKAGED" ]; then # it brings its own menu entry; one from a project folder would hide it
+        rm -f "$APPS/korogame.desktop" "$APPS/korogame-screen.desktop"
+        kbuildsycoca6 >/dev/null 2>&1 || true
+        return
+    fi
+    cat >"$APPS/korogame.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Korogame
+Comment=All your games on one screen
+Exec="$ROOT/korogame-build" run
+Icon=korogame
+Categories=Game;
+StartupWMClass=korogame
+EOF
+    say "Installed. Remove it again with: $0 uninstall"
+}
+
+cmd_uninstall() {
+    rm -f "$APPS/korogame.desktop" "$APPS/korogame-screen.desktop" "$ICONS/256x256/apps/korogame.png"
+    say "Menu entry and icon removed. Your games, saves and settings are still in $HOME_DIR"
+}
+
+cmd_run() {
+    # The first start from the menu: there is nothing yet, and no terminal to say so.
+    if [ -z "${KOROGAME_FS:-}" ] && [ ! -f "$IMG" ] && [ ! -t 1 ] && command -v konsole >/dev/null; then
+        exec konsole --hold -e "$ROOT/korogame-build" setup
+    fi
+    mount_storage
+    export KOROGAME_BUILDER="$ROOT/korogame-build"
+    exec "$(program)" "$@"
+}
+
+# ---------------------------------------------------------------- xbox 360 look and sounds
+# Microsoft's own update for the console, from Microsoft. Its files are not part of Korogame:
+# they go from there to this computer, and stay here.
+cmd_xbox() {
+    need curl; need bsdtar; need ffmpeg
+    mount_storage
+    [ -x "$(program)" ] || cmd_app
+    local zip="${1:-}" url name
+    if [ -z "$zip" ]; then
+        say "Looking for Microsoft's latest Xbox 360 system update"
+        url="$(curl -fsSIL -A 'Mozilla/5.0' -o /dev/null -w '%{url_effective}' https://www.xbox.com/system-update-usb)" || die "xbox.com did not answer. With your own copy: $0 xbox /path/to/SystemUpdate.zip"
+        name="$(basename "$url")"
+        [[ "$url" == https://download.microsoft.com/* && "$name" =~ ^SystemUpdate_[0-9]+_USB\.zip$ ]] || die "Microsoft's page changed: it now leads to $url. With your own copy: $0 xbox /path/to/SystemUpdate.zip"
+        say "$name, from download.microsoft.com"
+        fetch "$url" "$name"
+        zip="$CACHE/$name"
+    fi
+    [ -e "$zip" ] || die "$zip does not exist"
+    if [ -f "$zip" ] && [[ "${zip,,}" == *.zip ]] && ! bsdtar -tf "$zip" >/dev/null 2>&1; then
+        [ "$zip" != "$CACHE/${name:-}" ] || rm -f "$zip" # our own download: fetch it again next time
+        die "$zip is damaged or not complete"
+    fi
+    say "Taking out sounds and pictures"
+    KOROGAME_FS="$FS" "$(program)" --import-xbox "$(realpath "$zip")"
+}
+
+# ---------------------------------------------------------------- system: controller, packages, Steam
+ask() { local a; [ -z "${KOROGAME_YES:-}" ] || return 0; read -rp "$1 [y/N] " a || true; case "$a" in [yYsS]*) ;; *) return 1 ;; esac; }
+
+# Some Xbox One controllers describe themselves wrongly over Bluetooth (two bytes are missing), and Linux then
+# ignores them. The free driver xpadneo repairs that. Its recipe comes from the AUR, at a version that was checked.
+XPADNEO="${KOROGAME_XPADNEO:-cc64ac7ef9a4926b18d7c7904649a88fefbb864d}" # 0.10.5
+pad_state() {
+    local d
+    for d in /sys/bus/hid/devices/0005:045E:*; do
+        [ -e "$d" ] || { echo none; return; }
+        [ -e "$d/driver" ] && basename "$(readlink -f "$d/driver")" || echo refused
+        return
+    done
+}
+cmd_controller() {
+    need pacman; need sudo; need git; need makepkg
+    if ! pacman -Q xpadneo-dkms >/dev/null 2>&1; then
+        local kernel d; kernel="$(cat "/usr/lib/modules/$(uname -r)/pkgbase" 2>/dev/null)" || die "the kernel was updated: restart the computer, then run this again"
+        local want=(dkms)
+        [ -d "/usr/lib/modules/$(uname -r)/build" ] || want+=("$kernel-headers")
+        cat <<EOF
+This installs the Xbox controller driver xpadneo (https://github.com/atar-axis/xpadneo):
+  1. from Arch: ${want[*]}
+  2. from the AUR: xpadneo-dkms, compiled here and again after each kernel update
+It asks for your password. Remove it with: sudo pacman -Rs xpadneo-dkms
+EOF
+        ask "Continue?" || die "nothing was changed"
+        mount_storage
+        d="$FS/build/xpadneo"; rm -rf "$d"; mkdir -p "$d"
+        git -C "$d" init -q
+        git -C "$d" fetch -q --depth 1 https://aur.archlinux.org/xpadneo-dkms.git "$XPADNEO"
+        git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD
+        sudo pacman -S --needed "${want[@]}" || die "pacman did not finish. If a file was not found, update the system first: sudo pacman -Syu"
+        (cd "$d" && makepkg -si --nocheck) || die "the driver could not be installed"
+    fi
+    modinfo hid_xpadneo >/dev/null 2>&1 || die "the driver was not built for this kernel ($(uname -r)): see dkms status"
+    sudo modprobe hid_xpadneo || die "the kernel refused the driver"
+    sleep 2
+    case "$(pad_state)" in
+        xpadneo) say "Your controller works now" ;;
+        none) say "The driver is ready. Switch the controller on" ;;
+        *) say "The driver is ready. Switch the controller off (hold the Xbox button) and on again" ;;
+    esac
+}
+
+# Everything for a new Arch computer, in order. Can be run again: finished parts are skipped.
+cmd_setup() {
+    need pacman; need sudo
+    local folder
+    if [ -n "$PACKAGED" ] && [ ! -f "$FOLDER_FILE" ] && [ ! -f "$IMG" ]; then
+        echo "Korogame needs one folder for its cores, game environments and saves. It grows up to $IMG_SIZE as you use it."
+        read -rp "Folder [$HOME_DIR]: " folder || true
+        cmd_folder "${folder:-$HOME_DIR}"
+    fi
+    local want=(base-devel git clang lld python curl ffmpeg imagemagick udisks2 e2fsprogs libarchive
+        sdl3 libpulse libpcap wayland libxkbcommon fontconfig freetype2 libjpeg-turbo libpng libwebp lz4 zstd
+        libx11 libxext libxi libxrandr libxrender mesa vulkan-icd-loader systemd-libs dbus) missing=()
+    [ -n "$PACKAGED" ] || want+=(rust)
+    mapfile -t missing < <(pacman -T "${want[@]}" || true)
+    if [ ${#missing[@]} -gt 0 ] && [ -n "${missing[0]}" ]; then
+        say "Needed from Arch: ${missing[*]}"
+        sudo pacman -S --needed "${missing[@]}" || die "pacman did not finish. If a file was not found, update the system first: sudo pacman -Syu"
+    fi
+    cmd_storage
+    cmd_app
+    # Without these Korogame still works, so a failure does not stop the rest.
+    (cmd_xbox) || say "No Xbox 360 sounds and icons for now. Later: $0 xbox"
+    cmd_install
+    if [ "$(pad_state)" = refused ] || { [ "$(pad_state)" = none ] && ! pacman -Q xpadneo-dkms >/dev/null 2>&1; }; then
+        (cmd_controller) || say "The controller driver was not installed. Later: $0 controller"
+    fi
+    if [ ! -f "$SESSION" ] && command -v kwin_wayland >/dev/null && ask "Add Korogame to the login screen, to play without the desktop?"; then
+        (cmd_session) || say "Not added. Later: $0 session"
+    fi
+    if [ -f "$SESSION" ] && [ ! -f "$UNITS/korogame-login.service" ] && [ -r "$GRUB/grub.cfg" ] && [ -x /usr/bin/plasmalogin ] && ask "Add Korogame to the start menu (GRUB) too?"; then
+        (cmd_grub) || say "Not added. Later: $0 grub"
+    fi
+    say "Korogame is installed. It builds its PC and PlayStation 2 cores when you first open it"
+}
+
+# Saved games of all systems in one zip file.
+cmd_saves() {
+    mount_storage
+    case "${1:-}" in
+        export|show|import) "$(program)" --saves "$@" ;;
+        *) die "use: $0 saves export [folder] | show <file> | import <file>" ;;
+    esac
+}
+
+# ---------------------------------------------------------------- without the desktop
+SYS=/usr/local/lib/korogame
+SESSION=/usr/share/wayland-sessions/korogame.desktop
+UNITS=/etc/systemd/system
+USERNAME="$(id -un)"
+POINT="/run/media/$USERNAME/$LABEL"
+
+session_files() { # folder: writes the files there, for a look and for tests
+    case "$ROOT$HOME_DIR$POINT" in *[!A-Za-z0-9/._-]*) die "the path $ROOT or $HOME_DIR has characters that systemd does not accept" ;; esac
+    cat >"$1/session" <<EOF
+#!/bin/bash
+# Korogame alone on the screen, without the desktop. Made by korogame-build session.
+if [ -z "\${KOROGAME_SESSION:-}" ]; then
+    export KOROGAME_SESSION=1
+    # Started from its entry in GRUB: the system's own start animation was already shown.
+    grep -qw korogame /proc/cmdline && export KOROGAME_NO_INTRO=1
+    mkdir -p "\$HOME/.local/state"
+    exec kwin_wayland --xwayland --no-lockscreen --exit-with-session "\$0" >"\$HOME/.local/state/korogame-session.log" 2>&1
+fi
+dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
+# Shows the window that asks for the password, should something need it.
+[ -x /usr/lib/polkit-kde-authentication-agent-1 ] && { /usr/lib/polkit-kde-authentication-agent-1 & }
+for _ in \$(seq 60); do [ -d "$POINT/lost+found" ] && break; sleep 0.5; done
+"$ROOT/korogame-build" run
+echo "Korogame ended with code \$?"
+systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XAUTHORITY
+kill \$(jobs -p) 2>/dev/null
+exit 0
+EOF
+    cat >"$1/korogame.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Korogame
+Comment=Only your games, without the desktop
+Exec=$SYS/session
+DesktopNames=KDE
+EOF
+    # The storage image, mounted at the start of the system: the desktop would ask for the password.
+    cat >"$1/korogame-storage.service" <<EOF
+[Unit]
+Description=Korogame's storage
+RequiresMountsFor=$HOME_DIR/storage
+ConditionPathExists=$IMG
+ConditionPathExists=!$POINT/lost+found
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mkdir -p $POINT
+ExecStart=/usr/bin/mount -o loop,nosuid,nodev $IMG $POINT
+ExecStop=/usr/bin/umount $POINT
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+cmd_session() {
+    need sudo
+    if [ "${1:-}" = remove ]; then
+        ask "Remove Korogame from the login screen?" || die "nothing was changed"
+        [ ! -f "$UNITS/korogame-login.service" ] || cmd_grub remove
+        sudo systemctl disable korogame-storage.service 2>/dev/null || true
+        sudo rm -f "$SESSION" "$UNITS/korogame-storage.service" "$SYS/session"
+        sudo rmdir "$SYS" 2>/dev/null || true
+        sudo systemctl daemon-reload
+        say "Removed"
+        return
+    fi
+    need kwin_wayland
+    [ -f "$IMG" ] || die "no storage image yet, run: $0 storage"
+    cat <<EOF
+This adds "Korogame" to the sessions of the login screen, next to the desktop. It creates:
+  $SESSION
+  $SYS/session
+  $UNITS/korogame-storage.service  (mounts Korogame's storage at the start, without asking for a password)
+Remove it with: $0 session remove
+EOF
+    ask "Continue?" || die "nothing was changed"
+    local d; d="$(mktemp -d)"
+    session_files "$d"
+    sudo install -Dm755 "$d/session" "$SYS/session"
+    sudo install -Dm644 "$d/korogame.desktop" "$SESSION"
+    sudo install -Dm644 "$d/korogame-storage.service" "$UNITS/korogame-storage.service"
+    rm -r "$d"
+    sudo systemctl daemon-reload
+    sudo systemctl enable korogame-storage.service
+    say "Done. Log out, and choose Korogame as the session in the login screen"
+}
+
+GRUB=/boot/grub
+grub_without() { sed '/^# --- korogame begin/,/^# --- korogame end/d' "$1"; }
+# The first entry of a menu once more, as "Korogame": same kernel, same options, and one word for the login screen.
+grub_entry() {
+    awk '
+        !found && /^[ \t]*menuentry / { found = 1; print "# --- korogame begin"; print "menuentry \"Korogame\" --id korogame --class korogame {"; inside = 1; next }
+        inside && /^[ \t]*}/ { print "}"; print "# --- korogame end"; exit }
+        inside && /^[ \t]*(remember|savedefault)/ { next }   # the usual choice stays what it was
+        inside && /^[ \t]*linux/ { print $0 " korogame"; linux = 1; next }
+        inside { print }
+        END { if (!linux) exit 1 }' "$1"
+}
+grub_with() { # menu entry: the entry goes behind the first one
+    awk -v entry="$2" '{ print } !done && /^[ \t]*menuentry / { inside = 1 } inside && /^[ \t]*}/ { while ((getline line < entry) > 0) print line; inside = 0; done = 1 }' "$1"
+}
+# Themes that show the entries as pictures need one for Korogame, in their own style.
+grub_pictures() { # theme folder, output folder
+    local t i size n
+    for t in "$1"/*/; do
+        n="$(basename "$t")"; i="$t/icons/arch.png"
+        [ -f "$i" ] || continue
+        mkdir -p "$2/$n"
+        size="$(magick identify -format '%wx%h' "$i")"
+        local w="${size%x*}" h="${size#*x}" mask="$2/$n/mask.png" out="$2/$n/korogame.png"
+        case "$n" in
+            matrix-corridor) # keeps the signs on both sides
+                magick "$i" -alpha extract -fill white -draw "rectangle $((w * 25 / 100)),0 $((w * 75 / 100)),$h" \
+                    \( -size "$((w / 2))x$((h * 62 / 100))" -background white -fill black -font "$FONT_BOLD" -gravity center label:Korogame -trim +repage -resize "x$((h * 48 / 100))" \) -gravity center -composite "$mask" ;;
+            matrix-rain) magick -size "$size" xc:white \( -background white -fill black -font "$FONT_BOLD" -pointsize $((h * 74 / 100)) label:Korogame -trim +repage -resize "72%x100%" \) -gravity west -geometry +8+4 -composite "$mask" ;;
+            matrix-trace) magick -size "$size" xc:white \( -background white -fill black +antialias -font "$FONT_MONO" -pointsize 15 label:Korogame -trim +repage -scale 800% \) -colorspace gray -gravity west -geometry +0+4 -composite "$mask" ;;
+            matrix) magick -size "$size" xc:none -fill '#86efac' -font "$FONT_MONO" -pointsize 28 -gravity west -annotate +8+0 '> Korogame' "$out"; continue ;;
+            *) rmdir "$2/$n"; continue ;;
+        esac
+        # Dark, with the letters cut out: the bright bar behind shines through.
+        magick -size "$size" xc:'#010503' "$mask" -alpha off -compose CopyOpacity -composite "$out"
+        rm "$mask"
+    done
+}
+login_files() { # folder, "yes" for no password
+    cat >"$1/login" <<EOF
+#!/bin/sh
+# Tells the login screen that the computer was started for Korogame. Made by korogame-build grub.
+f=/etc/plasmalogin.conf.d/95-korogame.conf
+rm -f "\$f"
+grep -qw korogame /proc/cmdline || exit 0
+mkdir -p "\${f%/*}"
+cat >"\$f" <<END
+$([ "$2" = yes ] && printf '[Autologin]\nUser=%s\nSession=korogame\nRelogin=false' "$USERNAME" || printf '[Greeter]\nPreselectedUser=%s\nPreselectedSession=korogame.desktop' "$USERNAME")
+END
+EOF
+    cat >"$1/korogame-login.service" <<EOF
+[Unit]
+Description=Start Korogame when it was chosen in GRUB
+Before=plasmalogin.service display-manager.service
+RequiresMountsFor=/etc /usr/local
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$SYS/login
+
+[Install]
+WantedBy=graphical.target
+EOF
+}
+cmd_grub() {
+    need sudo; need grub-script-check
+    local cfg="$GRUB/grub.cfg" d t to free
+    [ -r "$cfg" ] || die "$cfg is not readable"
+    # Menus made by grub-mkconfig read custom.cfg, and lose changes made in them. Menus written by hand often do not.
+    if grep -q 'custom\.cfg' "$cfg"; then to="$GRUB/custom.cfg"; else to="$cfg"; fi
+    d="$(mktemp -d)"
+    if [ -f "$to" ]; then grub_without "$to" >"$d/old.cfg"; else : >"$d/old.cfg"; fi
+    if [ "${1:-}" = remove ]; then
+        ask "Remove Korogame from the start menu (GRUB)?" || die "nothing was changed"
+        grub-script-check "$d/old.cfg" || die "$to has an error of its own: nothing was changed"
+        [ ! -f "$to" ] || { sudo install -m644 "$d/old.cfg" "$to.new"; sudo mv "$to.new" "$to"; }
+        sudo rm -f "$GRUB"/themes/*/icons/korogame.png
+        sudo systemctl disable korogame-login.service 2>/dev/null || true
+        sudo rm -f "$UNITS/korogame-login.service" "$SYS/login" /etc/plasmalogin.conf.d/95-korogame.conf
+        sudo systemctl daemon-reload
+        rm -r "$d"
+        say "Removed"
+        return
+    fi
+    [ -f "$SESSION" ] || die "first add Korogame to the login screen: $0 session"
+    [ -x /usr/bin/plasmalogin ] || die "this needs KDE's login screen (plasma-login-manager)"
+    grub_entry "$cfg" >"$d/entry" || die "the first entry of $cfg does not start Linux: nothing was changed"
+    if [ "$to" = "$cfg" ]; then grub_with "$d/old.cfg" "$d/entry" >"$d/new.cfg"; else cat "$d/old.cfg" "$d/entry" >"$d/new.cfg"; fi
+    grub-script-check "$d/new.cfg" || die "GRUB would not understand the new menu: nothing was changed"
+    grep -q -- '--id korogame' "$d/new.cfg" || die "the entry could not be added: nothing was changed"
+    mkdir "$d/pictures"
+    if command -v magick >/dev/null; then
+        FONT_BOLD="$(fc-match -f '%{file}' 'Noto Sans:semibold')" FONT_MONO="$(fc-match -f '%{file}' 'JetBrains Mono,monospace:medium')" grub_pictures "$GRUB/themes" "$d/pictures"
+    fi
+    echo "This adds Korogame to the start menu (GRUB). The change to $to:"
+    diff -u "$([ -f "$to" ] && echo "$to" || echo /dev/null)" "$d/new.cfg" | tail -n +3 || true
+    cat <<EOF
+It also creates:
+  $SYS/login and $UNITS/korogame-login.service  (tell the login screen what was chosen)
+$(cd "$d/pictures" && for t in */korogame.png; do [ -f "$t" ] && echo "  $GRUB/themes/${t%/*}/icons/korogame.png"; done)
+A copy of the menu is kept as $to.before-korogame. The usual choice and the waiting time stay the same.
+Remove it with: $0 grub remove
+EOF
+    ask "Continue?" || { rm -r "$d"; die "nothing was changed"; }
+    echo "Without a password, anyone who can switch this computer on gets into your account by choosing Korogame."
+    if ask "Start Korogame without asking for your password?"; then free=yes; else free=no; fi
+    login_files "$d" "$free"
+    [ ! -f "$to" ] || sudo cp -n "$to" "$to.before-korogame"
+    sudo install -Dm755 "$d/login" "$SYS/login"
+    sudo install -Dm644 "$d/korogame-login.service" "$UNITS/korogame-login.service"
+    for t in "$d"/pictures/*/korogame.png; do
+        [ ! -f "$t" ] || sudo install -m644 "$t" "$GRUB/themes/$(basename "$(dirname "$t")")/icons/korogame.png"
+    done
+    sudo systemctl daemon-reload
+    sudo systemctl enable korogame-login.service
+    # The menu itself last, in one step.
+    sudo install -m644 "$d/new.cfg" "$to.new"
+    sudo mv "$to.new" "$to"
+    rm -r "$d"
+    if [ "$free" = yes ]; then say "Done. Choose Korogame at the next start"; else say "Done. Choose Korogame at the next start: the login screen then asks for your password with Korogame already selected"; fi
+}
+
+# This uses Arch's own package manager and asks for the password.
+cmd_steam() {
+    need pacman; need sudo
+    local gpu=() v home="${XDG_DATA_HOME:-$HOME/.local/share}/Steam"
+    if ! command -v steam >/dev/null; then
+        for v in /sys/class/drm/card*/device/vendor; do
+            case "$(cat "$v" 2>/dev/null)" in
+                0x1002) gpu+=(lib32-vulkan-radeon) ;;
+                0x8086) gpu+=(lib32-vulkan-intel) ;;
+                0x10de) gpu+=(lib32-nvidia-utils) ;;
+            esac
+        done
+        cat <<EOF
+Steam is a 32-bit program, so this does the following:
+  1. switches on Arch's "multilib" package source in /etc/pacman.conf (a copy is kept as pacman.conf.korogame)
+  2. updates the whole system, because Arch does not support installing onto an older one
+  3. installs: steam lib32-mesa ${gpu[*]:-}
+pacman shows its list and asks before it changes anything.
+EOF
+        read -rp "Continue? [y/N] " v
+        case "$v" in [yYsS]*) ;; *) die "nothing was changed" ;; esac
+        if ! pacman-conf --repo-list | grep -qx multilib; then
+            sudo cp -n /etc/pacman.conf /etc/pacman.conf.korogame
+            sudo sed -i '/^#\[multilib\]$/,/^#Include/ s/^#//' /etc/pacman.conf
+            pacman-conf --repo-list | grep -qx multilib || die "multilib could not be switched on: see /etc/pacman.conf"
+        fi
+        sudo pacman -Syu --needed steam lib32-mesa "${gpu[@]}" || die "pacman did not finish. Run this again to continue"
+    fi
+    # Steam's own files are large: they go next to Korogame's, not on the system partition.
+    if [ ! -e "$home" ] && [ ! -L "$home" ]; then
+        mount_storage
+        mkdir -p "$FS/steam" "$(dirname "$home")"
+        ln -s "$FS/steam" "$home"
+        say "Steam keeps its files in $FS/steam"
+    fi
+    say "Steam is installed. Sign in to the window that opens now, and tick \"Remember me\""
+    setsid -f steam >/dev/null 2>&1
+    echo "If the system was updated, restart the computer when it suits you."
+}
+
+usage() {
+    cat <<EOF
+Usage: ./korogame-build <command>
+
+  setup              everything for a new Arch computer: packages, Korogame,
+                     Xbox 360 sounds and icons, menu entry, controller driver
+  folder [path]      show or choose where the package keeps its data
+  storage            create and mount the storage image on DATA
+  proton [version]   install Proton ($PROTON) and umu-launcher ($UMU)
+  pcsx2 [version]    download, patch and compile PCSX2
+                     (stable = default, nightly, or a tag such as v2.8.2)
+  xbox [zip]         take sounds and icons out of the Xbox 360's system update:
+                     Microsoft's latest, or your own copy
+  controller         install the driver for Xbox controllers over Bluetooth
+                     (asks first; needs your administrator password)
+  steam              install the Steam program, for games that need it
+                     (asks first; needs your administrator password)
+  session [remove]   add Korogame to the login screen, to play without the desktop
+                     (asks first; needs your administrator password)
+  grub [remove]      add Korogame to the start menu of the computer
+                     (asks first; needs your administrator password)
+  saves export [folder] | show <file> | import <file>
+                     all saved games in one zip file
+  app                compile Korogame itself
+  install [icon]     add Korogame to the application menu
+  uninstall          remove it from the menu
+  run [--window]     start Korogame
+  unmount            detach the storage image
+EOF
+}
+
+case "${1:-}" in
+    setup|folder|xbox|controller|storage|proton|latest|tools|pcsx2|steam|session|grub|saves|app|install|uninstall|run|unmount) c="$1"; shift; "cmd_$c" "$@" ;;
+    *) usage ;;
+esac

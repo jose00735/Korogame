@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Korogame (picture of a paused game)
+Exec=/usr/lib/korogame/korogame
+NoDisplay=true
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2

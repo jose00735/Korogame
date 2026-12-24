@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Korogame</title>
+<link rel="stylesheet" href="style.css">
+<body class="big">
+<div id="home" aria-label="Home"></div>
+<section id="library" hidden aria-label="Library">
+<header>
+  <h1>My games</h1>
+  <nav id="platforms" aria-label="Platform"></nav>
+  <time class="clock"></time>
+</header>
+<main id="shelf" class="flow" aria-label="Games"></main>
+<section id="info"><h2 id="title"></h2><p id="meta"></p></section>
+</section>
+<img id="still" alt="" hidden>
+<section id="disc" hidden aria-label="Game menu">
+  <div id="stage">
+    <div id="case"></div>
+    <div id="tray"><div id="platter"></div><i></i></div>
+  </div>
+  <div id="menu"><h2></h2><p></p><div id="actions"></div><p id="status" role="status"></p></div>
+</section>
+<section id="cores" hidden aria-label="Cores">
+  <div id="core-list"></div>
+  <div id="console">
+    <div id="stage-line"><strong id="step">Nothing is being built</strong><span id="count"></span></div>
+    <div id="bar"><i></i></div>
+    <pre id="log" aria-label="Build output"></pre>
+  </div>
+</section>
+<section id="sheet" hidden aria-label="Settings">
+  <div id="sheet-side"><h2></h2><p id="sheet-game"></p><ul id="sheet-lines"></ul><p id="sheet-help"></p><p id="sheet-note" role="status"></p></div>
+  <div id="sheet-rows"></div>
+  <pre id="sheet-log" hidden></pre>
+</section>
+<div id="notice" hidden role="status"></div>
+<section id="skins" hidden aria-label="Skins"><h2>Skins</h2><div id="skin-list"></div><p id="skin-note" role="status"></p></section>
+<div id="flash" hidden role="status"><h2></h2><p></p></div>
+<footer id="hints"></footer>
+<div id="boot" class="wait" aria-hidden="true"><div class="orb"><i></i><i></i><i></i><b><svg viewBox="0 0 100 100" aria-hidden="true"><path fill="#3f9c2f" d="M33 26h11v20l17-20h14L55 49l21 25H62L44 53v21H33z"/></svg></b></div><p>Korogame</p></div>
+<script src="app.js"></script>
+</body>
+</html>

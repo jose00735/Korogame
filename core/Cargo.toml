@@ -1,0 +1,12 @@
+[package]
+name = "korogame-core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+lzxd = "0.2.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "3", features = ["json"] }

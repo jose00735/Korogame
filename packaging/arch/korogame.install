@@ -1,0 +1,13 @@
+post_install() {
+  echo "Run 'korogame-build setup' as your normal user: it chooses a folder for the games' data and installs what the cores need."
+}
+# The login session and the GRUB entry are made by korogame-build, so pacman does not know them.
+pre_remove() {
+  if grep -qs /usr/lib/korogame/ /usr/local/lib/korogame/session; then
+    KOROGAME_YES=1 HOME=/root /usr/lib/korogame/korogame-build session remove ||
+      echo "The login session or the GRUB entry could not be removed completely."
+  fi
+}
+post_remove() {
+  echo "Your games, saves and settings are still in the folder you chose (~/.config/korogame/folder)."
+}

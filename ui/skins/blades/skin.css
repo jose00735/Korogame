@@ -1,0 +1,62 @@
+/* Sizes: vh = pixels of a 1080 line screen / 10.8 */
+:root { --accent:#4aa83c; --ink:#15181a; --back:linear-gradient(#eef0f1,#b9bfc3) }
+body { background:#b7bcc1 }
+#home { position:absolute; inset:0; overflow:hidden }
+#home .panel { position:absolute; top:0; bottom:0; left:var(--l); right:var(--r); overflow:hidden; visibility:hidden; transform:translateX(var(--away)); transition:transform .46s cubic-bezier(.2,.75,.2,1),visibility 0s .46s;
+  background:radial-gradient(ellipse 42% 34% at 74% 47%,#00000088 0,#00000078 45%,#0000 100%),radial-gradient(ellipse 60% 18% at 50% 74%,#ffffff30 0,#fff0 100%),linear-gradient(#0002,#0000 40%) var(--c); background-size:cover }
+#home .panel.under { transform:none }
+#home .panel.on { visibility:visible; transform:none; transition:transform .46s cubic-bezier(.2,.75,.2,1),visibility 0s }
+/* slow light in the background */
+.waves { position:absolute; inset:0; overflow:hidden }
+.waves i { position:absolute; left:-20vh; bottom:-34vh; width:150vh; height:80vh; border-radius:50%; background:radial-gradient(ellipse at 50% 50%,#ffffff2e 0,#fff0 68%); animation:drift 15s ease-in-out infinite alternate }
+.waves i:nth-child(2) { left:30vh; bottom:-10vh; width:120vh; height:50vh; animation-duration:22s; animation-direction:alternate-reverse }
+.waves i:nth-child(3) { left:0; bottom:20vh; width:150vh; height:26vh; animation-duration:19s }
+@keyframes drift { from { transform:translateX(-24vh) rotate(-9deg) } to { transform:translateX(26vh) rotate(8deg) scale(1.15) } }
+.panel.on :is(.row,.card,.tray,h2) { animation:follow .42s cubic-bezier(.1,.8,.2,1) backwards }
+.panel.on .row:nth-child(1) { animation-delay:.10s } .panel.on .row:nth-child(2) { animation-delay:.13s } .panel.on .row:nth-child(3) { animation-delay:.16s } .panel.on .row:nth-child(4) { animation-delay:.19s }
+.panel.on .row:nth-child(5) { animation-delay:.22s } .panel.on .row:nth-child(n+6) { animation-delay:.25s } .panel.on .tray { animation-delay:.28s }
+@keyframes follow { from { transform:translateX(var(--turn,8vh)); opacity:0 } }
+.detail.new > * { animation:show-up .3s cubic-bezier(.1,.8,.2,1) backwards }
+@keyframes show-up { from { transform:perspective(120vh) rotateY(38deg) scale(.86); opacity:0 } }
+.row.on::after { content:""; position:absolute; inset:0; background:linear-gradient(100deg,#fff0 30%,#4aa83c30 50%,#fff0 70%); transform:translateX(-100%); animation:sheen 2.6s .3s ease-in-out infinite }
+.row { overflow:hidden }
+@keyframes sheen { 0% { transform:translateX(-100%) } 45%,100% { transform:translateX(100%) } }
+.panel.on .tray.on .icon { animation:pulse 1.5s ease-in-out infinite }
+@keyframes pulse { 0%,100% { box-shadow:0 0 0 0 #fff0 } 50% { box-shadow:0 0 2.4vh .7vh #ffffffc0 } }
+/* menus come from the side, like a blade */
+#sheet:not([hidden]), #cores:not([hidden]), #disc:not([hidden]) { animation:blade-in .42s cubic-bezier(.2,.75,.2,1) backwards; box-shadow:0 0 6vh #000a }
+@keyframes blade-in { from { transform:translateX(100vw) } }
+.head { position:absolute; left:0; right:0; top:0; height:11.944vh; border-radius:0 0 6.481vh 6.481vh; background:linear-gradient(100deg,#0006,#0003 60%,#0002),linear-gradient(#0002,#0000) }
+.foot { position:absolute; left:0; right:0; top:83.056vh; bottom:0; border-radius:6.481vh 6.481vh 0 0; background:linear-gradient(#0000004d,#0000007a) }
+#home h2 { position:absolute; left:13.148vh; top:7.037vh; font-size:4.074vh; line-height:5.926vh; font-weight:400; color:#fff; text-shadow:0 0.185vh 0.37vh #0008 }
+#home .list { position:absolute; left:11.204vh; top:15.185vh; width:56.111vh }
+#home .list.low { top:37.037vh }
+.row { position:relative; display:flex; align-items:center; gap:3.519vh; width:100%; height:5.833vh; padding:0 0 0 3.704vh; font-size:2.963vh; border-radius:0; border-bottom:0.185vh solid #0003 }
+.row .icon { width:3.704vh; height:3.704vh; flex:none; opacity:.75; filter:drop-shadow(0 0.185vh 0.185vh #0005) }
+.row .text { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding-right:1.111vh }
+.row .sub, .row .pic, .tray .pic { display:none }
+.panel.on .row.on { background:linear-gradient(90deg,#fff,#fdfffd 60%,#e4f2e0); border-bottom:0.37vh solid #0003 }
+.row.on .icon { filter:brightness(.62); opacity:1 }
+.card { position:absolute; left:11.204vh; top:13.704vh; width:53.241vh; height:19.259vh; border:0.185vh solid #0006; border-radius:1.111vh; background:linear-gradient(#ddd98d 4.907vh,#d3e8bd 5vh,#c6e3ab); overflow:hidden }
+#home .card h3 { padding:0 1.667vh; font-size:3.519vh; line-height:4.815vh; font-weight:400 }
+.face { position:absolute; left:2.037vh; top:7.222vh; width:10.741vh; height:10.741vh; border:0.37vh solid #7c7f82; background:linear-gradient(145deg,#a5adb5,#3b4148) }
+.face .icon { width:100%; height:100%; padding:1.296vh }
+.card dl { position:absolute; left:13.611vh; right:1.481vh; top:6.204vh; display:grid; grid-template-columns:auto auto; font-size:3.148vh; line-height:3.889vh; margin:0 }
+.card dd { margin:0; text-align:right }
+.tray { position:absolute; left:13.981vh; right:4.074vh; top:73.796vh; height:6.111vh; padding:0 3.148vh 0 10vh; display:flex; align-items:center; font-size:2.963vh; border-radius:3.056vh; border:0.278vh solid #0004;
+  background:linear-gradient(#ffffff80,#ffffff38 45%,#ffffff18) }
+.tray .icon { position:absolute; left:-1.574vh; top:-1.481vh; width:8.519vh; height:8.519vh; padding:2.037vh; border-radius:50%; border:0.278vh solid #0005; background:radial-gradient(circle at 50% 30%,#ffffffb0,#ffffff40 70%); opacity:.95 }
+.tray .sub { margin-left:auto; opacity:.8 }
+.panel.on .tray.on { background:linear-gradient(#fff,#e8f3e4) }
+.panel.on .tray.on .icon { background:radial-gradient(circle at 50% 30%,#fff,#bfe0b4 75%); filter:brightness(.9) }
+#home .detail { position:absolute; left:68.981vh; right:3.704vh; top:15.37vh; display:flex; flex-direction:column; align-items:center; gap:2.037vh; text-align:center }
+.detail .case { --h:44.444vh }
+.detail .icon { width:20.37vh; height:20.37vh; margin:8.333vh 0 1.852vh; opacity:.85 }
+#home .detail > div { color:#fff; text-shadow:0 1px 3px #000a }
+.detail h3 { font-size:3.333vh; font-weight:400 } .detail p { font-size:2.593vh; opacity:.8 }
+.blade { position:absolute; left:0; top:0; width:17.593vh; height:100vh; padding:0; border-radius:0; pointer-events:none; transition:transform .46s cubic-bezier(.2,.75,.2,1) }
+.blade .edge { position:absolute; inset:0; background-size:100% 100%; transition:transform .3s }
+.blade.right .edge { transform:scaleX(-1) }
+.blade span { position:absolute; transform-origin:0 0; transform:rotate(90deg) translateY(-50%); white-space:nowrap; font:3.519vh/4.63vh "Barlow",sans-serif; color:#111; pointer-events:auto; transition:top .46s,left .46s }
+body:not(.menu) #home:not([hidden]) ~ footer { position:fixed; left:calc(var(--from) + 11.852vh); right:calc(var(--to) + 5.556vh); bottom:4.259vh; color:#fff; font-size:2.593vh; padding:0; gap:2.407vh; text-shadow:0 0.185vh 0.278vh #0008 }
+body:not(.menu) #home:not([hidden]) ~ footer .key-A { order:9; margin-left:auto; flex-direction:row-reverse }

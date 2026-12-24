@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Korogame
+Comment=All your games on one screen
+Exec=korogame
+Icon=korogame
+Categories=Game;
+StartupWMClass=korogame

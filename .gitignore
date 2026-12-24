@@ -1,0 +1,7 @@
+/storage/
+/cache/
+/target/
+/dist/
+/.cargo-env
+*.pkg.tar.*
+__pycache__/

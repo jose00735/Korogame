@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["core", "app"]
+default-members = ["core"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+
+[profile.release]
+debug = false
+panic = "abort"

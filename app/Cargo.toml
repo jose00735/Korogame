@@ -1,0 +1,22 @@
+[package]
+name = "korogame"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+korogame-core = { path = "../core" }
+servo = "0.9.0"
+winit = "0.30"
+euclid = "0.22"
+url = "2"
+http = "1"
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
+serde_json = "1"
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server"] }
+glow = "0.17"
+gilrs = "0.11"
+libc = "0.2"
+zbus = "5"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

@@ -1,0 +1,51 @@
+# Arch package for Korogame. Build it with ../../make-arch-package.sh, from the last commit of this folder.
+pkgname=korogame
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='All your games on one screen: Windows games through Proton, PlayStation 2 games through PCSX2'
+arch=(x86_64)
+url='https://github.com/jose00735/korogame'
+license=(GPL-3.0-or-later OFL-1.1)
+depends=(bash curl git python sudo udisks2 e2fsprogs libarchive ffmpeg imagemagick fontconfig freetype2 libpng
+         libpulse libglvnd wayland libxkbcommon systemd-libs dbus zlib expat hicolor-icon-theme)
+makedepends=(cargo clang lld)
+optdepends=('base-devel: compile PCSX2 (korogame-build setup installs these)'
+            'kwin: pause PC games behind the menu, and the session without the desktop'
+            'steam: games that need it'
+            'xpadneo-dkms: Xbox controllers over Bluetooth'
+            'plasma-login-manager: start Korogame from GRUB')
+install=korogame.install
+# Link-time optimisation breaks the C parts of Servo.
+options=(!lto !debug)
+source=("korogame::git+file://$(realpath "$startdir/../..")")
+sha256sums=(SKIP)
+
+prepare() {
+  cd korogame
+  cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+build() {
+  cd korogame
+  # No folder names of the computer that built it.
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --frozen -p korogame
+}
+check() {
+  cd korogame
+  CARGO_TARGET_DIR="$srcdir/target" cargo test --release --frozen -p korogame-core
+}
+package() {
+  local to="$pkgdir/usr/lib/korogame"
+  install -Dm755 target/release/korogame "$to/korogame"
+  cd korogame
+  install -m755 korogame-build "$to/korogame-build"
+  install -d "$pkgdir/usr/bin"
+  ln -s ../lib/korogame/korogame-build "$pkgdir/usr/bin/korogame-build"
+  install -m755 packaging/arch/korogame.sh "$pkgdir/usr/bin/korogame"
+  install -Dm644 -t "$to/pcsx2/frontend" pcsx2/frontend/*
+  install -Dm644 -t "$pkgdir/usr/share/applications" packaging/arch/korogame.desktop packaging/arch/korogame-screen.desktop
+  install -Dm644 packaging/arch/korogame.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/korogame.svg"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/korogame/README.md"
+  install -Dm644 ui/skins/README.md "$pkgdir/usr/share/doc/korogame/skins.md"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/korogame" ui/fonts/*-OFL.txt
+}

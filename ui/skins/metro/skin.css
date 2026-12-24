@@ -1,0 +1,35 @@
+/* Sizes: vh = pixels of a 1080 line screen / 10.8 */
+:root { --accent:#109110; --ink:#3a3f42; --back:linear-gradient(#f7f8f9,#cfd6d9) }
+body { background:radial-gradient(ellipse 90% 70% at 85% 110%,#fff 0,#fff0 70%),radial-gradient(ellipse 70% 60% at 10% 0,#fff 0,#fff0 75%),linear-gradient(160deg,#dfe4e6,#c4ccd0 50%,#e6eaec) }
+#home { position:absolute; inset:0; overflow:hidden }
+.who { position:absolute; right:13.333vh; top:6.389vh; display:flex; gap:2.5vh; align-items:center; text-align:right }
+.who strong { display:block; font-size:2.593vh; line-height:2.593vh; font-weight:400 } .who .clock { font-size:1.759vh; opacity:.7 }
+.who .face { width:4.259vh; height:4.259vh; background:linear-gradient(145deg,#8d969c,#3b4148) } .who .icon { width:100%; height:100%; padding:0.556vh }
+#home .tabs { position:absolute; left:calc(50vw - 50vh); top:15.37vh; display:flex; gap:7.407vh }
+#home .tabs button { font-size:3.889vh; line-height:5.37vh; padding:0; opacity:.55; box-shadow:none; font-weight:300 }
+#home .tabs button.on { opacity:1; color:#0d780d }
+#home .track { position:absolute; top:24.63vh; left:calc(50vw - 57.778vh) }
+#home .page { position:absolute; top:0; left:0; width:115.833vh; height:55.093vh; display:grid; grid-template-columns:25.648vh 32.037vh 32.407vh 24.907vh; grid-template-rows:repeat(3,18.148vh); grid-auto-flow:column; gap:0.278vh;
+  transform-origin:0 0; opacity:.42; transition:transform .42s cubic-bezier(.1,.75,.15,1),opacity .42s }
+#home .page.on { opacity:1 }
+.tile { position:relative; padding:0; border-radius:0; overflow:hidden; color:#fff; background:linear-gradient(135deg,#1fa91f,#069106 50%,#007c00) }
+.tile .icon { position:absolute; left:50%; top:7.407vh; width:7.407vh; height:7.407vh; margin:-3.704vh 0 0 -3.704vh }
+.tile .text { position:absolute; left:0; right:0; bottom:0; padding:0 1.111vh 0 1.759vh; font-size:2.407vh; line-height:5.741vh; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.tile .sub, .tile .pic { display:none }
+.tile.picture { background:#20262a }
+.tile.picture .icon { display:none }
+.tile.picture .pic { display:block; position:absolute; left:0; top:0; width:100%; height:100%; object-fit:cover; object-position:50% 35% }
+.tile.picture .text { line-height:4.167vh; padding-left:1.111vh; background:#000000cc }
+.p0 { grid-column:2/4; grid-row:1/3 } .p1 { grid-column:2; grid-row:3 } .p2 { grid-column:3; grid-row:3 }
+.p3 { grid-column:4; grid-row:1 } .p4 { grid-column:4; grid-row:2 } .p5 { grid-column:4; grid-row:3 }
+#home .page.on .tile.on { z-index:2; outline:0.463vh solid #fff; box-shadow:0 0 0 0.648vh #5fc53a,0 0 2.407vh 0.833vh #7de04e; transform:scale(1.025) }
+#home .page.on .tile { transition:transform .16s ease-out }
+#home .page.on .tile:active { transform:scale(.96) }
+#home .page.on .tile.on::after { content:""; position:absolute; inset:0; background:linear-gradient(115deg,#fff0 35%,#ffffff3c 50%,#fff0 65%); transform:translateX(-100%); animation:gloss 3.4s .5s ease-in-out infinite }
+@keyframes gloss { 0% { transform:translateX(-100%) } 40%,100% { transform:translateX(100%) } }
+#home .tabs button { transition:opacity .3s,color .3s }
+/* pictures move slowly while their tile is chosen */
+.tile.picture .pic { transition:transform 5s ease-out } .page.on .tile.on .pic { transform:scale(1.12) }
+body:not(.menu) #home:not([hidden]) ~ footer { position:fixed; left:15.556vh; bottom:2.037vh; padding:0; font-size:2.407vh }
+/* The console's shoulder buttons are white, made for a dark ground. */
+footer .button[alt=LB], footer .button[alt=RB] { filter:brightness(.38) }

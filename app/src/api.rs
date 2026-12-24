@@ -1,0 +1,402 @@
+//! Answers the interface: its own files, covers, the library and starting games.
+use crate::{Event, HOME, desktop, skins, sound, builder::Builder, display::Formats, session::Session};
+use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE};
+use korogame_core::{Game, Platform, online, run, saves, sheet, steam, store::Store, ubisoft};
+use serde_json::{Value, json};
+use servo::{WebResourceLoad, WebResourceResponse};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}};
+use winit::event_loop::EventLoopProxy;
+
+pub struct Reply {
+    status: StatusCode,
+    kind: &'static str,
+    body: Vec<u8>,
+}
+impl Reply {
+    fn ok(kind: &'static str, body: impl Into<Vec<u8>>) -> Reply {
+        Reply { status: StatusCode::OK, kind, body: body.into() }
+    }
+    fn error(status: StatusCode, text: impl ToString) -> Reply {
+        Reply { status, kind: "text/plain; charset=utf-8", body: text.to_string().into_bytes() }
+    }
+    fn json(r: io::Result<Value>) -> Reply {
+        match r {
+            Ok(v) => Reply::ok("application/json", v.to_string()),
+            Err(e) => Reply::error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    }
+}
+
+pub struct Api {
+    shared: Arc<Shared>,
+    waiting: RefCell<HashMap<u64, WebResourceLoad>>,
+    next: Cell<u64>,
+}
+
+/// What the answering threads need.
+struct Shared {
+    store: Store,
+    proxy: EventLoopProxy<Event>,
+    formats: Formats,
+    size: Mutex<(u32, u32)>,
+    /// A PS2 game is running or starting.
+    busy: AtomicBool,
+    /// Windows games that run now, newest last.
+    pc: Mutex<Vec<Game>>,
+    /// The one behind the menu, and whether it is frozen.
+    held: Mutex<Option<(Game, bool)>>,
+    /// The last picture of a game, shown behind the menu; its number, and the number the interface shows.
+    still: Mutex<(u32, Vec<u8>)>,
+    drawn: (Mutex<u32>, Condvar),
+    /// What a start is waiting for, in words.
+    progress: Mutex<String>,
+    builder: Builder,
+    sounds: sound::Sounds,
+}
+
+impl Api {
+    pub fn new(proxy: EventLoopProxy<Event>, formats: Formats) -> io::Result<Api> {
+        let shared = Shared { store: Store::open()?, proxy, formats, size: Mutex::default(), busy: AtomicBool::new(false), pc: Mutex::default(), held: Mutex::default(), still: Mutex::default(), drawn: Default::default(), progress: Mutex::default(), builder: Builder::default(), sounds: Default::default() };
+        run::thaw_all(&shared.store);
+        if shared.store.ui().steam && steam::installed() && !steam::status().running {
+            let _ = steam::open(true).inspect_err(|e| eprintln!("Steam: {e}"));
+        }
+        Ok(Api { shared: Arc::new(shared), waiting: RefCell::default(), next: Cell::new(0) })
+    }
+    pub fn set_size(&self, size: (u32, u32)) {
+        *self.shared.size.lock().unwrap() = size;
+    }
+    /// Before Korogame closes.
+    pub fn leave(&self) {
+        self.shared.builder.stop();
+        run::thaw_all(&self.shared.store);
+    }
+    pub fn has_pc(&self) -> bool {
+        !self.shared.pc.lock().unwrap().is_empty()
+    }
+    pub fn pc_ended(&self, id: &str) {
+        self.shared.pc.lock().unwrap().retain(|g| g.id != id);
+        self.shared.held.lock().unwrap().take_if(|h| h.0.id == id);
+    }
+    /// The Xbox button in a Windows game: Korogame comes to the front and the game stops.
+    pub fn standby(&self) {
+        let s = self.shared.clone();
+        std::thread::spawn(move || {
+            let Some(game) = s.pc.lock().unwrap().last().cloned() else { return };
+            {
+                let mut held = s.held.lock().unwrap();
+                if held.is_some() {
+                    drop(held);
+                    let _ = desktop::front_korogame().inspect_err(|e| eprintln!("window: {e}"));
+                    return;
+                }
+                *held = Some((game.clone(), false));
+            }
+            let picture = desktop::picture().inspect_err(|e| eprintln!("picture of the game: {e}")).unwrap_or_default();
+            let n = s.keep(picture);
+            let meta = s.store.meta(&game.id);
+            let pause = run::can_pause(&game, &meta);
+            let info = json!({ "id": game.id, "title": meta.title.as_ref().unwrap_or(&game.title), "platform": "pc", "still": n, "frozen": pause });
+            let _ = s.proxy.send_event(Event::Standby(info));
+            s.wait_drawn(n);
+            if let Err(e) = desktop::front_korogame() {
+                eprintln!("window: {e}");
+            }
+            if pause {
+                // Ended or continued meanwhile: nothing to stop.
+                let mut held = s.held.lock().unwrap();
+                if let Some(h) = held.as_mut().filter(|h| h.0.id == game.id) {
+                    match run::freeze(&s.store, &game.id, true) {
+                        Ok(()) => h.1 = true,
+                        Err(e) => eprintln!("pausing {}: {e}", game.id),
+                    }
+                }
+            }
+        });
+    }
+    /// The picture of a PS2 game that was just paused.
+    pub fn standby_ps2(&self, info: Value, picture: impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static) {
+        let s = self.shared.clone();
+        std::thread::spawn(move || {
+            let n = s.keep(picture().inspect_err(|e| eprintln!("picture of the game: {e}")).unwrap_or_default());
+            let mut info = info;
+            info["still"] = json!(n);
+            let _ = s.proxy.send_event(Event::Standby(info));
+            s.wait_drawn(n);
+            let _ = s.proxy.send_event(Event::Menu);
+        });
+    }
+    pub fn set_busy(&self, busy: bool) {
+        self.shared.busy.store(busy, Ordering::Relaxed);
+    }
+
+    pub fn handle(&self, load: WebResourceLoad) {
+        let url = load.request().url.clone().into_url();
+        if url.scheme() == "data" {
+            return; // a picture written inside the page: Servo reads it itself
+        }
+        if !url.as_str().starts_with(HOME) {
+            // The interface has no business on the network.
+            return send(load, Reply::error(StatusCode::FORBIDDEN, "blocked"));
+        }
+        let path = url.path().trim_start_matches('/').to_string();
+        let file = match path.as_str() {
+            "" => Some(("text/html; charset=utf-8", include_str!("../../ui/index.html"))),
+            "style.css" => Some(("text/css; charset=utf-8", include_str!("../../ui/style.css"))),
+            "app.js" => Some(("text/javascript; charset=utf-8", include_str!("../../ui/app.js"))),
+            _ => None,
+        };
+        let font: Option<&'static [u8]> = match path.as_str() {
+            "fonts/selawik-light.ttf" => Some(include_bytes!("../../ui/fonts/selawik-light.ttf")),
+            "fonts/selawik-regular.ttf" => Some(include_bytes!("../../ui/fonts/selawik-regular.ttf")),
+            "fonts/selawik-semibold.ttf" => Some(include_bytes!("../../ui/fonts/selawik-semibold.ttf")),
+            "fonts/barlow.ttf" => Some(include_bytes!("../../ui/fonts/barlow.ttf")),
+            _ => None,
+        };
+        if let Some(font) = font {
+            return send(load, Reply::ok("font/ttf", font));
+        }
+        if let Some((kind, text)) = file {
+            return send(load, Reply::ok(kind, text));
+        }
+        // Everything else may touch the disk or the network, so it gets its own thread.
+        let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        let id = self.next.replace(self.next.get() + 1);
+        self.waiting.borrow_mut().insert(id, load);
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let _ = shared.proxy.send_event(Event::Reply(id, answer(&shared, &path, &query)));
+        });
+    }
+
+    pub fn finish(&self, id: u64, reply: Reply) {
+        if let Some(load) = self.waiting.borrow_mut().remove(&id) {
+            send(load, reply);
+        }
+    }
+}
+
+impl Shared {
+    fn keep(&self, picture: Vec<u8>) -> u32 {
+        let mut still = self.still.lock().unwrap();
+        *still = (still.0 + 1, picture);
+        still.0
+    }
+    /// Until the interface shows that picture, so that nothing flashes in between. Never long.
+    fn wait_drawn(&self, n: u32) {
+        let drawn = self.drawn.0.lock().unwrap();
+        let _ = self.drawn.1.wait_timeout_while(drawn, std::time::Duration::from_millis(700), |d| *d < n);
+    }
+    /// Lets a Windows game go on and shows it.
+    fn go_on(&self, id: &str) -> io::Result<()> {
+        self.held.lock().unwrap().take_if(|h| h.0.id == id);
+        let _ = run::freeze(&self.store, id, false); // it may not have been frozen
+        desktop::front(&run::numbers(&self.store, id), true)
+    }
+}
+
+fn send(load: WebResourceLoad, reply: Reply) {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(reply.kind));
+    let response = WebResourceResponse::new(load.request().url.clone().into_url()).headers(headers).status_code(reply.status);
+    let mut out = load.intercept(response);
+    out.send_body_data(reply.body);
+    out.finish();
+}
+
+fn play_ps2(s: &Shared, g: &Game, spot: bool) -> io::Result<Value> {
+    if s.formats.is_empty() {
+        return Err(io::Error::other("this graphics driver cannot share pictures between programs"));
+    }
+    if s.busy.swap(true, Ordering::Relaxed) {
+        return Err(io::Error::other("another PS2 game is still running"));
+    }
+    let size = *s.size.lock().unwrap();
+    match Session::start(&s.store, g, spot, size, s.formats.clone(), s.proxy.clone()) {
+        Ok(session) => {
+            let _ = s.proxy.send_event(Event::Started(session));
+            Ok(json!({}))
+        }
+        Err(e) => {
+            s.busy.store(false, Ordering::Relaxed);
+            Err(e)
+        }
+    }
+}
+
+fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
+    let store = &s.store;
+    let art = path.strip_prefix("original/").map(|f| skins::original_file(store, f));
+    if let Some(found) = art.or_else(|| path.strip_prefix("skins/").map(|f| skins::file(store, f))) {
+        return match found {
+            Some((kind, body)) => Reply::ok(kind, body),
+            None => Reply::error(StatusCode::NOT_FOUND, "no such file in this skin"),
+        };
+    }
+    if let Some(name) = path.strip_prefix("covers/") {
+        if name.contains(['/', '%']) || name.starts_with('.') {
+            return Reply::error(StatusCode::NOT_FOUND, "no such cover");
+        }
+        let kind = if name.ends_with("png") { "image/png" } else if name.ends_with("webp") { "image/webp" } else { "image/jpeg" };
+        return match std::fs::read(store.data.join("covers").join(name)) {
+            Ok(b) => Reply::ok(kind, b),
+            Err(_) => Reply::error(StatusCode::NOT_FOUND, "no such cover"),
+        };
+    }
+    if path == "api/still" {
+        return Reply::ok("image/jpeg", s.still.lock().unwrap().1.clone());
+    }
+    if path == "api/picture" {
+        return match online::picture(query.get("url").map(String::as_str).unwrap_or("")) {
+            Ok(b) => Reply::ok(if b.starts_with(b"\x89PNG") { "image/png" } else if b.starts_with(b"RIFF") { "image/webp" } else { "image/jpeg" }, b),
+            Err(e) => Reply::error(StatusCode::NOT_FOUND, e),
+        };
+    }
+    let arg = |k: &str| query.get(k).map(String::as_str).unwrap_or("");
+    let game = || {
+        let id = query.get("id").map(String::as_str).unwrap_or("");
+        store.games().into_iter().find(|g| g.id == id).ok_or_else(|| io::Error::other("this game is no longer in the library"))
+    };
+    Reply::json(match path {
+        "api/games" => Ok(store.games().iter().map(|g| show(store, g)).collect()),
+        "api/scan" => store.scan().map(|games| {
+            for g in &games {
+                if let Err(e) = online::look_up(store, g) {
+                    eprintln!("{}: {e}", g.title);
+                }
+            }
+            if let Err(e) = online::years(store, &games) {
+                eprintln!("years: {e}");
+            }
+            games.iter().map(|g| show(store, g)).collect()
+        }),
+        "api/skins" => Ok(skins::list(store)),
+        "api/ui" => {
+            let mut ui = store.ui();
+            ui.skin = query.get("skin").cloned().or(ui.skin);
+            ui.sound = query.get("sound").and_then(|v| v.parse().ok()).or(ui.sound);
+            match query.is_empty() {
+                false => store.save_ui(&ui).map(|()| json!(ui)),
+                true => {
+                    let player = std::env::var("USER").unwrap_or_default();
+                    Ok(json!({ "skin": ui.skin, "recent": ui.recent, "sound": ui.sound.unwrap_or(2), "player": player, "padRefused": korogame_core::pads::refused(), "startSound": korogame_core::xbox::has_start(store, ui.skin.as_deref().unwrap_or("metro")), "original": skins::original(store), "session": std::env::var_os("KOROGAME_SESSION").is_some(), "noIntro": std::env::var_os("KOROGAME_NO_INTRO").is_some() }))
+                }
+            }
+        }
+        "api/sound" => {
+            s.sounds.play(store, arg("skin"), arg("name"), arg("volume").parse().unwrap_or(2));
+            Ok(json!({}))
+        }
+        "api/steam" => match arg("do") {
+            "ready" => steam::ready(std::time::Duration::from_secs(120)).map(|()| json!({})),
+            _ => Ok(json!(steam::status())),
+        },
+        "api/running" => game().map(|g| json!(g.platform == Platform::Pc && run::running(store, &g.id))),
+        "api/drawn" => {
+            *s.drawn.0.lock().unwrap() = arg("n").parse().unwrap_or(0);
+            s.drawn.1.notify_all();
+            Ok(json!({}))
+        }
+        "api/go-on" => game().and_then(|g| s.go_on(&g.id)).map(|()| json!({})),
+        "api/progress" => Ok(json!({ "text": *s.progress.lock().unwrap() })),
+        // The saved games from Windows, before a start.
+        "api/saves" => game().and_then(|g| match arg("do") {
+            "take" => saves::take(store, &g).map(|n| json!({ "copied": n })),
+            "keep" => saves::keep(store, &g).map(|()| json!({})),
+            _ => saves::check(store, &g).map(|c| json!(c)),
+        }),
+        "api/windows" => match arg("do") {
+            "open" => saves::open_windows().map(|w| json!(w)),
+            "never" => {
+                let mut ui = store.ui();
+                ui.no_windows = true;
+                store.save_ui(&ui).map(|()| json!({}))
+            }
+            _ => Ok(if store.ui().no_windows { json!({ "state": "none" }) } else { json!(saves::windows()) }),
+        },
+        "api/room" => Ok(json!({ "text": run::room() })),
+        "api/spot" => game().map(|g| {
+            let time = store.spot(&g).and_then(|p| p.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+            json!({ "time": time.map(|t| t.as_millis() as u64) })
+        }),
+        "api/forget-spot" => game().and_then(|g| match store.spot(&g).filter(|p| p.is_file()) {
+            Some(p) => std::fs::remove_file(p).map(|()| json!({})),
+            None => Ok(json!({})),
+        }),
+        "api/stop" => game().map(|g| {
+            run::stop(store, &g.id);
+            json!({})
+        }),
+        "api/window" => {
+            let _ = s.proxy.send_event(Event::Window(query.get("do").cloned().unwrap_or_default()));
+            Ok(json!({}))
+        }
+        "api/cores" => Ok(json!(store.cores())),
+        "api/latest" => crate::builder::latest(store),
+        "api/build" => s.builder.start(store, query, s.proxy.clone()).map(|()| json!({})),
+        "api/build-stop" => {
+            s.builder.stop();
+            Ok(json!({}))
+        }
+        "api/sheet" => sheet::show(store, arg("sheet"), game().ok().as_ref()),
+        "api/set" => {
+            // PCSX2 writes its settings when it ends, over anything changed meanwhile.
+            if s.busy.load(Ordering::Relaxed) && (["ps2", "saves", "saves-in"].contains(&arg("sheet")) || arg("id").starts_with("ps2-") && arg("sheet") != "cover") {
+                Err(io::Error::other("quit the PS2 game first"))
+            } else {
+                sheet::set(store, arg("sheet"), game().ok().as_ref(), arg("key"), arg("value"))
+            }
+        }
+        "api/browse" => sheet::browse(arg("mode"), arg("dir")),
+        "api/play" => game().and_then(|g| match g.platform {
+            Platform::Pc => ubisoft::prepare(store, &g, &store.meta(&g.id), &|t| *s.progress.lock().unwrap() = t).and_then(|()| run::start(store, &g, &store.meta(&g.id))).map(|child| {
+                s.pc.lock().unwrap().push(g.clone());
+                let (store, g, proxy) = (Store { fs: store.fs.clone(), data: store.data.clone() }, g.clone(), s.proxy.clone());
+                std::thread::spawn(move || {
+                    let _ = proxy.send_event(Event::Pc(json!(run::watch(&store, &g, child))));
+                });
+                json!({})
+            }),
+            Platform::Ps2 => play_ps2(s, &g, query.contains_key("spot")),
+        }.inspect(|_| {
+            s.progress.lock().unwrap().clear();
+            let mut ui = store.ui();
+            ui.recent.retain(|id| *id != g.id);
+            ui.recent.insert(0, g.id.clone());
+            ui.recent.truncate(30);
+            if let Err(e) = store.save_ui(&ui) {
+                eprintln!("last played: {e}");
+            }
+        })),
+        "api/game" => match query.get("do").map(String::as_str) {
+            Some(c @ ("resume" | "stop" | "reset" | "park")) => Ok(c.to_string()),
+            Some(c @ ("save" | "load")) => Ok(format!("{c} 1")),
+            _ => Err(io::Error::other("unknown command")),
+        }
+        .map(|c| {
+            let _ = s.proxy.send_event(Event::Game(c));
+            json!({})
+        }),
+        _ => return Reply::error(StatusCode::NOT_IMPLEMENTED, "This menu is not ready yet"),
+    })
+}
+
+fn show(store: &Store, g: &Game) -> Value {
+    let m = store.meta(&g.id);
+    json!({
+        "id": g.id,
+        "title": m.title.as_ref().unwrap_or(&g.title),
+        "platform": g.platform,
+        "year": m.year.or(g.year),
+        "cover": m.cover.as_ref().map(|c| format!("covers/{c}")),
+        "needs": g.needs,
+        "tag": m.tag.unwrap_or(g.platform),
+        "works": m.works,
+        "steam": run::uses_steam(g, &m),
+        "ubisoft": ubisoft::provided(store, &m),
+        "scan": m.whole.unwrap_or(g.platform == Platform::Ps2 && !m.own_cover), // shows the whole front, with its own band
+    })
+}
