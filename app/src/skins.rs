@@ -39,7 +39,7 @@ pub fn file(store: &Store, path: &str) -> Option<(&'static str, Vec<u8>)> {
 }
 
 pub fn original_file(store: &Store, name: &str) -> Option<(&'static str, Vec<u8>)> {
-    if !plain(name) {
+    if !plain(name.strip_prefix("guide/").unwrap_or(name)) {
         return None;
     }
     Some((kind(name)?, std::fs::read(store.data.join("original").join(name)).ok()?))

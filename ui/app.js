@@ -118,6 +118,7 @@ function place() {
 const about = g => [NAMES[g.platform], g.year, g.region].filter(Boolean).join("  ·  ");
 
 function hints() {
+  back();
   document.body.classList.toggle("tunes", playing && !sheet);
   if (!playing || sheet) document.body.classList.remove("calm");
   const list = testing ? [["B", "Hold to leave"]] : typing() ? [["A", "Letter"], ["X", "Delete"], ["Y", "Space"], ["LB", "Capitals"], ["Start", "Done"], ["B", "Cancel"]] : sheet ? [["A", "Change"], ["B", "Back"]] : playing ? [["A", music?.playing ? "Pause" : "Resume"], ["LB RB", "Songs"], ["X", "Pictures"], ["Y", "Choose music"], ["B", "Back"]] : skinsOpen() ? [["A", "Use"], ["B", "Close"]] : coresOpen() ? [["A", "Select"], ...(building || !ready() ? [] : [["B", "Back"]])] : open ? [["A", "Select"], ["B", paused(open) ? "Korogame menu" : "Back"]]
@@ -131,6 +132,7 @@ function hints() {
 }
 
 function openDisc(g) {
+  dropGuide();
   $("#work").hidden = true;
   open = g; menuAt = 0; busy = false;
   const d = $("#disc"), cd = el("div", "cd");
@@ -175,7 +177,7 @@ function actions(items) {
   mark(); hints();
 }
 const mark = () => [...$("#actions").children].forEach((b, i) => b.classList.toggle("on", i === menuAt));
-function closeDisc() { open = null; busy = false; $("#disc").hidden = true; showStill(null); document.body.classList.remove("menu"); hints(); }
+function closeDisc() { dropGuide(); open = null; busy = false; $("#disc").hidden = true; showStill(null); document.body.classList.remove("menu"); hints(); }
 const act = (what, g) => openSheet(what, g.id);
 
 async function game(what, g) {
@@ -188,6 +190,7 @@ window.korogameSession = id => {
   waits = waits.filter(p => p.id !== id);
   const mine = open && open.id === id, why = mine ? failure : "";
   if (mine || !open) { waiting = false; failure = ""; }
+  if (guiding?.g?.id === id && !gone[id]) return closeDisc(), drawHome();
   if (gone[id]) { gone[id](); delete gone[id]; } // the player ended it, and the menu that did so stays
   else if (why) { busy = false; $("#disc").className = "open"; $("#status").words = why; sound("error"); }
   else if (mine) closeDisc();
@@ -203,10 +206,10 @@ window.korogameStandby = async p => {
   last = p;
   // Whatever menu was open belongs to the time before the game.
   sheet = null; $("#sheet").hidden = true; closeSkins(); closePlayer(); $("#cores").hidden = true; busy = false;
-  if (g) openDisc(g);
+  if (g && ui.guide) { closeDisc(); showStill(p); guiding = { g, away: "opening" }; } else if (g) openDisc(g);
   await stillReady;
   requestAnimationFrame(() => requestAnimationFrame(() => api("drawn", { n: p.still })));
-  sound("open");
+  if (g && ui.guide) openGuide(g); else sound("open");
   drawHome();
 };
 let stillReady = Promise.resolve();
@@ -224,9 +227,11 @@ function showStill(p) {
 async function goOn(g) {
   if (busy) return;
   busy = true;
-  sound("close");
-  $("#disc").classList.add("leave");
-  await new Promise(r => setTimeout(r, 200));
+  if (!guiding) {
+    sound("close");
+    $("#disc").classList.add("leave");
+    await new Promise(r => setTimeout(r, 200));
+  }
   if (g.platform !== "pc") { await game("resume", g); waits = waits.filter(p => p.id !== g.id); }
   else {
     try { await api("go-on", { id: g.id }); waits = waits.filter(p => p.id !== g.id); } catch (e) { busy = false; openDisc(g); return say(e.message); }
@@ -235,11 +240,115 @@ async function goOn(g) {
   closeDisc();
   drawHome();
 }
-// The Xbox button goes back to the game that was paused last, or opens the music.
+// ---- The Xbox button. With the player's own Xbox 360 files: the console's Guide (guide.js), over the paused game or
+// over Korogame. Without them: back to the game that was paused last, or the music.
+let xbox = null, guiding = null, asked = false; // guiding: { g, over, away, leaving }
+const covered = () => !!sheet || playing || skinsOpen() || coresOpen() || !!testing;
+const guideIn = () => guiding && !guiding.away;
+async function openGuide(g, tab) {
+  const mine = guiding = { g, over: !!g };
+  asked = false;
+  try { xbox ||= await XboxGuide.load(name => sound(`guide-${name}`)); } catch (e) { console.log(`guide: ${e.message}`); }
+  if (guiding !== mine) return;
+  if (!xbox) { ui.guide = false; guiding = null; return g ? openDisc(g) : guide(); }
+  document.body.classList.add("guiding");
+  const logo = Object.assign(el("img", "gamer"), { alt: "", src: `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100"><rect width="100" height="100" fill="#fff"/><path fill="#3f9c2f" d="M33 26h11v20l17-20h14L55 49l21 25H62L44 53v21H33z"/></svg>')}` });
+  xbox.show($("#guide"), { words: t, tabs: guideTabs, music: () => ui.music && (music || {}), player: Math.min(4, lastPlayer), art: logo,
+    time: new Date().toLocaleTimeString(lang, { hour: "numeric", minute: "2-digit" }), legend: { A: "Select", B: "Back", Y: "Korogame Home" }, controls: {
+      toggle: () => music?.song ? tune("toggle") : away(() => openSheet("music")), prev: () => tune("prev"), next: () => tune("next"), stop: () => tune("pause").then(() => tune("seek", { number: -1e6 })),
+      mode: () => tune("shuffle", { text: music?.shuffle ? "0" : "1" }), list: () => away(() => openSheet(music?.song ? "music-queue" : "music")),
+      volume: d => tune("volume", { number: Math.min(1, Math.max(.001, (music?.volume ?? .8) + d)) }) } }, tab);
+  if (ui.music) tune("state").catch(() => {});
+}
+// Something of Korogame opens in front of the Guide, which is there again afterwards.
+async function away(open) {
+  const mine = guiding;
+  mine.away = "opening";
+  await open();
+  if (guiding !== mine) return;
+  mine.away = true;
+  $("#guide").hidden = covered();
+  document.body.classList.toggle("guiding", !covered());
+  back();
+}
+function back() {
+  if (guiding?.away !== true || covered()) return;
+  guiding.away = false;
+  $("#guide").hidden = false;
+  document.body.classList.add("guiding");
+  xbox.fill();
+}
+function dropGuide() { if (!guiding) return; guiding = null; if (xbox) xbox.open = false; $("#guide").hidden = true; document.body.classList.remove("guiding"); }
+// Folds it together, then does what was chosen.
+async function leaveGuide(then) {
+  if (!guiding || guiding.leaving) return;
+  guiding.leaving = true;
+  const mine = guiding;
+  if (!$("#guide").hidden) await xbox.hide();
+  if (guiding !== mine) return;
+  if (guiding.g && then === goOn) return goOn(guiding.g);
+  dropGuide();
+  if (!open) showStill(null);
+  hints();
+  then?.();
+}
+const korogameHome = () => leaveGuide(() => { if (open) closeDisc(); goHome(); });
+function guideTabs() {
+  const g = guiding.g || games.find(g => waits.some(p => p.id === g.id)), p = paused(g), row = (text, run, more) => ({ text, run, ...more });
+  const sheetRow = (text, name, id) => row(text, () => away(() => openSheet(name, id)));
+  const console_ = g && g.platform !== "pc", keeps = console_ && about_(g.platform).states;
+  // These go back to the game.
+  const does = what => () => leaveGuide_(async () => { await api("game", { do: what, id: g.id }).catch(e => say(e.message)); waits = waits.filter(w => w.id !== g.id); });
+  const others = waits.map(w => games.find(x => x.id === w.id)).filter(x => x && x !== g);
+  const latest = every.length ? [...games].filter(x => played(x) < 1e6 && !waits.some(w => w.id === x.id)).sort((a, b) => played(a) - played(b)) : [];
+  const open_ = x => row(x.title, () => leaveGuide(() => openDisc(x)), { own: true });
+  return [
+    [row("My games", () => leaveGuide(() => { if (open) closeDisc(); library("all", "name"); }), { count: String(games.length) }), row("Last played", () => leaveGuide(() => { if (open) closeDisc(); library("all", "last played"); })),
+      ...(g ? [sheetRow("Game settings", "settings", g.id)] : []), sheetRow("Add a game", "add"), sheetRow("Save games", "saves"), row("Cores", () => away(showCores))],
+    p ? [row(`Continue ${g.title}`, () => guiding.over ? leaveGuide(goOn) : leaveGuide(() => goOn(g))), ...(keeps ? [row("Save here", does("save")), row("Load last save", does("load"))] : []),
+      ...(console_ && g.platform !== "switch" ? [row("Restart", does("reset"))] : []), row("Quit game", () => leaveGuide(async () => { openDisc(g); if (!console_) return quit(g); actions([]); $("#status").words = "Closing the game"; await api("forget-spot", { id: g.id }).catch(() => {}); game("stop", g); })),
+      row("Korogame Home", korogameHome), ...others.slice(0, 1).map(open_)].slice(0, 7)
+      : [row("Korogame Home", korogameHome), row("Open tray", () => leaveGuide(() => { if (open) closeDisc(); library("all", "name"); })), ...latest.slice(0, 5).map(open_)],
+    ui.music ? [row("Music player", () => away(showPlayer)), sheetRow("Your music", "music"), sheetRow("What comes next", "music-queue"), sheetRow("Played from YouTube", "music-recent")]
+      : [row("Music player", () => say("The music player is missing. Build Korogame again to get it"))],
+    [sheetRow("Controllers", "pads"), sheetRow("Bluetooth", "bluetooth"), sheetRow("Wi-Fi", "wifi"), sheetRow("Sounds", "sounds"), row("Skins", () => away(showSkins)), sheetRow("Settings", "general"),
+      row(asked ? "Press again to close Korogame" : "Close Korogame", () => { if (asked) return api("window", { do: "quit" }); asked = true; xbox.fill(); })],
+  ];
+}
+// Over the game's last picture until the game itself is there.
+async function leaveGuide_(then) {
+  if (busy || guiding.leaving) return;
+  busy = guiding.leaving = true;
+  await xbox.hide();
+  await then();
+  busy = false;
+  closeDisc();
+  drawHome();
+}
+function guideInput(name) {
+  if (!xbox?.open || guiding.leaving) return;
+  if (name === "b" && !xbox.sliding) return guide();
+  if (name === "y") return sound("guide-btn_selectG"), korogameHome();
+  if (name !== "a" && asked) asked = false, xbox.fill();
+  const did = xbox.input(name);
+  if (did) sound(`guide-${{ move: "btn_focusG", select: "btn_selectG", back: "btn_Back" }[did]}`);
+}
+let lastPlayer = 1;
 function guide() {
+  if (ui.guide) {
+    if (!guiding) return openGuide(null);
+    if (guiding.leaving) return;
+    if (guiding.away) { // whatever is in front of it goes too
+      sheet = null; $("#sheet").hidden = true;
+      guiding.away = "opening"; // not back again
+      closeSkins(); closePlayer(); $("#cores").hidden = true;
+      if (!open) document.body.classList.remove("menu");
+    }
+    return leaveGuide(guiding.over ? goOn : null);
+  }
   const p = waits.find(p => p === last) || waits[0], g = p && games.find(g => g.id === p.id);
   if (g) { closePlayer(); goOn(g); }
-  else if (playing) closePlayer();
+  else if (playing) { if (sheet) leaveSheet(() => {}); closePlayer(); }
   else if (ui.music) showPlayer();
 }
 let quitting = "";
@@ -375,7 +484,7 @@ function step(d) {
 }
 const columns = () => view === "grid" ? getComputedStyle($("#shelf")).gridTemplateColumns.split(" ").length : 1;
 // The program turns controller buttons into the same names.
-const route = name => name === "guide" ? testing || guide() : testing ? null : typing() ? boardInput(name) : sheet ? sheetInput(name) : playing ? playerInput(name) : skinsOpen() ? skinInput(name) : coresOpen() ? coreInput(name) : screen === "home" && !open ? homeInput(name) : ({
+const route = name => name === "guide" ? testing || guide() : guideIn() ? guideInput(name) : testing ? null : typing() ? boardInput(name) : sheet ? sheetInput(name) : playing ? playerInput(name) : skinsOpen() ? skinInput(name) : coresOpen() ? coreInput(name) : screen === "home" && !open ? homeInput(name) : ({
   left: () => open || step(-1), right: () => open || step(1),
   up: () => step(open ? -1 : -columns()), down: () => step(open ? 1 : columns()),
   a: () => open ? $("#actions").children[menuAt].click() : shown[at] && openDisc(shown[at]),
@@ -389,10 +498,12 @@ const route = name => name === "guide" ? testing || guide() : testing ? null : t
 const place3 = () => [screen, open?.id, sheet?.name, !!sheet?.browse, skinsOpen(), coresOpen(), playing, view, sort].join();
 const spot = () => [where, chosen[homeList[where]?.id], at, platform, menuAt, sheet?.at, skinAt, coreAt, keyAt].join();
 window.korogameInput = (name, player) => {
-  if (player) lit(player);
+  if (player) lit(player), lastPlayer = player;
   if (!$("#boot").hidden) return endBoot();
   const page = where, a = place3(), b = spot(), tray = open;
+  const own = ui.guide && (guideIn() || name === "guide");
   route(name);
+  if (own) return; // the Guide has its own sounds
   if (where !== page) sound(where > page ? "blade-right" : "blade-left");
   else if (name === "a") sound(open && !tray ? "open" : "select");
   else if (place3() !== a) sound(name === "b" || name === "start" && !coresOpen() ? "back" : "select");
@@ -1083,6 +1194,7 @@ function stir() {
   document.body.classList.remove("calm");
 }
 function drawMusic() {
+  if (guideIn()) xbox?.update();
   if (!playing) { const n = $("#hints .now"); if (n) n.replaceWith(nowPlaying()); return; }
   const m = music || {}, s = m.song;
   $("#now h2").textContent = m.loading || (s ? s.title : t("No music yet"));
@@ -1215,6 +1327,7 @@ function drawTester(pads) {
 // Called by the program when a Windows game ended.
 window.korogamePc = r => {
   const g = games.find(g => g.id === r.id);
+  if (guiding?.g?.id === r.id && quitting !== r.id) closeDisc();
   if (waits.some(p => p.id === r.id)) { waits = waits.filter(p => p.id !== r.id); if (open === g) openDisc(g); drawHome(); }
   if (quitting === r.id) { quitting = ""; return; } // the player ended it
   if (!g || (r.seconds > 90 && !r.text.length)) return;

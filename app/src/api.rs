@@ -160,6 +160,7 @@ impl Api {
         let file = match path.as_str() {
             "" => Some(("text/html; charset=utf-8", include_str!("../../ui/index.html"))),
             "style.css" => Some(("text/css; charset=utf-8", include_str!("../../ui/style.css"))),
+            "guide.js" => Some(("text/javascript; charset=utf-8", include_str!("../../ui/guide.js"))),
             "app.js" => Some(("text/javascript; charset=utf-8", include_str!("../../ui/app.js"))),
             "es.js" => Some(("text/javascript; charset=utf-8", include_str!("../../ui/es.js"))),
             _ => None,
@@ -340,7 +341,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
                 false => store.save_ui(&ui).map(|()| json!(ui)),
                 true => {
                     let player = std::env::var("USER").unwrap_or_default();
-                    Ok(json!({ "skin": ui.skin, "recent": ui.recent, "sound": ui.sound.unwrap_or(2), "player": player, "lang": language(ui.lang.as_deref()), "music": music::installed(store), "words": std::env::var_os("KOROGAME_WORDS").is_some(), "visual": ui.visual, "padRefused": korogame_core::pads::refused(), "platforms": console::list(), "hidden": ui.hidden, "startSound": korogame_core::xbox::has_start(store, ui.skin.as_deref().unwrap_or("metro")), "original": skins::original(store), "session": alone() }))
+                    Ok(json!({ "skin": ui.skin, "recent": ui.recent, "sound": ui.sound.unwrap_or(2), "player": player, "lang": language(ui.lang.as_deref()), "music": music::installed(store), "words": std::env::var_os("KOROGAME_WORDS").is_some(), "visual": ui.visual, "guide": korogame_core::xbox::guide(store), "padRefused": korogame_core::pads::refused(), "platforms": console::list(), "hidden": ui.hidden, "startSound": korogame_core::xbox::has_start(store, ui.skin.as_deref().unwrap_or("metro")), "original": skins::original(store), "session": alone() }))
                 }
             }
         }
@@ -416,7 +417,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
         // One question for the player's buttons and pictures, see music/main.go. Looking does not start it.
         "api/music" => match arg("do") {
             "state" | "levels" | "pause" if !s.music.on() => Ok(Value::Null),
-            what @ ("state" | "levels" | "pause" | "toggle" | "next" | "prev" | "seek" | "volume" | "art") => s.music.ask(store, json!({ "do": what, "text": arg("text"), "number": arg("number").parse::<f64>().unwrap_or(0.0) })),
+            what @ ("state" | "levels" | "pause" | "toggle" | "next" | "prev" | "seek" | "volume" | "shuffle" | "art") => s.music.ask(store, json!({ "do": what, "text": arg("text"), "number": arg("number").parse::<f64>().unwrap_or(0.0) })),
             _ => Err(io::Error::other("unknown command")),
         },
         "api/sheet" if arg("sheet").starts_with("music") => s.music.sheet(store, arg("sheet"), arg("id")),

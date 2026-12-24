@@ -99,6 +99,12 @@ Some copies bring an old `mf.dll` that crashes at the first video; Korogame uses
 
 ## Pausing and changing games
 
+### The Xbox 360's Guide
+
+The **Xbox button** opens the console's own Guide, over the paused game or over Korogame: tabs *Games & Apps*, *Home*, *Media* and *Settings* (LB and RB), its animations and its sounds. B or the Xbox button closes it and the game goes on; Y goes to Korogame's menu and leaves the game paused. Korogame reads the layouts, pictures and sounds from your own Xbox 360 system update (`./korogame-build xbox`) and keeps them in `data/original/guide/` on your computer: nothing of them is in this project. The rows are Korogame's. The console's fonts are encrypted and stay closed: Selawik takes their place. `core/src/xui.rs` reads the layouts, thanks to the format's description in [XUIHelper](https://github.com/SGCSam/XUIHelper) (GPL 3), and `ui/guide.js` draws them.
+
+Without these files there is a simpler menu:
+
 The **Xbox button** (Esc on the keyboard for console games) pauses the game: its last picture stays, dims, and the menu comes over it. *Continue*, or the Xbox button from anywhere, goes back. *Korogame menu* (B) leaves the game paused and shows it first on Home.
 
 **Several games can wait.** Starting another one asks whether to leave the paused games in the background or to quit them, and warns when the memory gets tight. Only two games of the same console cannot wait together: their emulator keeps its files for itself.
@@ -111,7 +117,7 @@ The **Xbox button** (Esc on the keyboard for console games) pauses the game: its
 
 ## Music
 
-The **Xbox button** opens the music player while no game is paused; with a paused game, its menu has *Music*. Music goes on behind games. A pauses, LB and RB change the song, left and right move in it, up and down set the volume, X changes the picture, Y opens the lists.
+With the Xbox files, the player is in the *Media* tab of the Guide: the song, play, previous, stop, next, order and volume. *Music player* there shows it on the whole screen. Without them, the **Xbox button** opens it while no game is paused.  Music goes on behind games. A pauses, LB and RB change the song, left and right move in it, up and down set the volume, X changes the picture, Y opens the lists.
 
 - **Your music:** choose its folder in the player's menu. FLAC, MP3, and with ffmpeg also M4A, OGG, Opus, WAV and WMA; by song, artist, album or genre.
 - **YouTube:** search, or paste a link to a video or playlist. [yt-dlp](https://github.com/yt-dlp/yt-dlp) finds the sound of the video and only that is played, so there are no advertisements and no video. When it stops working, update yt-dlp.

@@ -10,6 +10,7 @@ pub mod steam;
 pub mod store;
 pub mod ubisoft;
 pub mod xbox;
+pub mod xui;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

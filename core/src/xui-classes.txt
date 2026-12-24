@@ -1,0 +1,34 @@
+# Classes of the Xbox 360's layouts (XUIB version 8): name, base, properties in their stored order.
+# From the definitions of XUIHelper (github.com/SGCSam/XUIHelper, GPL 3). Types: b=bool i=integer u=unsigned s=string f=float v=vector o=object c=color x=custom q=quaternion; * is a list.
+GuideDashCommandNavButton XuiNavButton DashCommand:i
+HUDScene XuiScene OpenType:u LegendA:s LegendB:s LegendX:s LegendY:s ShowGamerInfo:b
+XuiBackButton XuiButton
+XuiButton XuiControl PressKey:u PressAnimObject:s PressAnimStartFrame:s PressAnimEndFrame:s FocusAnimObject:s FocusAnimStartFrame:s FocusAnimEndFrame:s
+XuiCanvas XuiElement
+XuiCaret XuiControl
+XuiCheckbox XuiControl PressKey:u
+XuiControl XuiElement ClassOverride:s Visual:s Enabled:b UnfocusedInput:b NavLeft:s NavRight:s NavUp:s NavDown:s NavTabForward:s NavTabBackward:s Text:s PointSize:f ImagePath:s HasContextMenu:b SizeToText:b UseNuiAsMouse:b AutoId:s HoverSelectTimer:f QuickInput:b
+XuiEdit XuiControl TextLimit:i AllowedChars:s PasswordChar:s ReadOnly:b Multiline:b SmoothScroll:b
+XuiElement - Id:s Width:f Height:f Position:v Scale:v Rotation:q Opacity:f Anchor:u Pivot:v Show:b BlendMode:u DisableTimelineRecursion:b DesignTime:b ColorWriteFlags:u ClipChildren:b EnableEffects:b DisableFocusRecursion:b GripTarget:b Hittable:b LayoutLineBreak:b LayoutFloat:b Column:u Row:u ColumnSpan:u RowSpan:u ColorFactor:c CenterPivot:b
+XuiFigure XuiElement Stroke:o Fill:o Closed:b Points:x
+XuiFigureFill - FillType:u FillColor:c TextureFileName:s Gradient:o Translation:v Scale:v Rotation:f WrapX:u WrapY:u BrushFlags:u TransformVersion:u
+XuiFigureFillGradient - Radial:b NumStops:i StopColor:c* StopPos:f*
+XuiFigureStroke - StrokeWidth:f StrokeColor:c
+XuiGridPanel XuiElement Columns:s Rows:s CellSpacing:f Param0:f Param1:f Param2:f Param3:f
+XuiGroup XuiElement
+XuiImage XuiElement SizeMode:u ImagePath:s BrushFlags:u TextureSurfaceElement:s LoadType:u
+XuiImagePresenter XuiElement SizeMode:u DataAssociation:u BrushFlags:u LoadType:u
+XuiLabel XuiControl MaxFlowLines:u
+XuiListItem XuiCheckbox Layout:u Checkable:b SelectedSize:v KeepSizeUnfocused:b InterItemSpacing:v SmoothScroll:b SmoothScrollBaseSpeed:f SmoothScrollMaxSpeed:f SmoothScrollAcceleration:f
+XuiNavButton XuiButton PressPath:s StayVisible:b SrcTransIndex:u DestTransIndex:u
+XuiNineGrid XuiElement TextureFileName:s LeftOffset:u TopOffset:u RightOffset:u BottomOffset:u NoCenter:b
+XuiProgressBar XuiControl RangeMin:i RangeMax:i Value:i
+XuiScene XuiControl DefaultFocus:s TransFrom:s TransTo:s TransBackFrom:s TransBackTo:s InterruptTransitions:u IgnorePresses:b RecurseTransitions:b
+XuiScrollEnd XuiControl Direction:u
+XuiSlider XuiControl RangeMin:i RangeMax:i Value:i Step:i Vertical:b AccelInc:i AccelTime:u
+XuiSound XuiElement State:u Loop:b Finish:b Volume:f
+XuiSoundXAudio XuiSound File:s
+XuiTabScene XuiScene TabCount:u Wrap:b UserInterrupt:b VerticalTabs:b NoAutoHide:b DefaultTab:u
+XuiText XuiElement Text:s TextColor:c DropShadowColor:c PointSize:f Font:s TextStyle:u LineSpacingAdjust:i TextScale:f
+XuiTextPresenter XuiElement TextColor:c DropShadowColor:c PointSize:f Font:s TextStyle:u LineSpacingAdjust:i DataAssociation:u TextScale:f
+XuiVisual XuiElement

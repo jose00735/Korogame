@@ -326,6 +326,14 @@ pub fn reset_sounds(store: &Store) -> io::Result<()> {
     }
     save(store, &c)
 }
+/// The console's Guide, for the Xbox button: made once from what was taken out. False: the player has no Xbox files.
+pub fn guide(store: &Store) -> bool {
+    original(store).join("guide/guide.json").is_file() || make_guide(store)
+}
+fn make_guide(store: &Store) -> bool {
+    let base = original(store);
+    base.join("firmware").is_dir() && crate::xui::make_guide(&base, &taken(store)).unwrap_or_else(|e| { eprintln!("guide: {e}"); false })
+}
 pub fn import(store: &Store, from: &Path, skin: &str) -> io::Result<String> {
     if Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
         return Err(io::Error::other("ffmpeg is missing: it is needed to read the Xbox's sounds"));
@@ -376,6 +384,7 @@ pub fn import(store: &Store, from: &Path, skin: &str) -> io::Result<String> {
         standard(c.entry(s.to_string()).or_default(), &all, &mine, s == skin);
     }
     save(store, &c)?;
+    make_guide(store);
     let locked = if t.locked.is_empty() { String::new() } else { format!(". {} encrypted files were left alone", t.locked.len()) };
     Ok(format!("{} sounds and {} pictures taken out{locked}", t.sounds, t.pictures))
 }

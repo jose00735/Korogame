@@ -28,7 +28,14 @@ impl Sounds {
     }
     /// Chosen by the player, then from `data/original`, then the skin's own.
     pub fn play(&self, store: &Store, skin: &str, name: &str, volume: u8) {
-        if volume == 0 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        if volume == 0 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+            return;
+        }
+        if let Some(n) = name.strip_prefix("guide-") {
+            let sound = self.ready.lock().unwrap().entry(name.into()).or_insert_with(|| crate::skins::original_file(store, &format!("guide/{n}.wav")).and_then(|f| wav(&f.1)).map(Arc::new)).clone();
+            if let Some(s) = sound {
+                let _ = self.play.lock().unwrap().send((s, if volume == 1 { 0.35 } else { 1.0 }));
+            }
             return;
         }
         let chosen = xbox::chosen(store).remove(skin).unwrap_or_default();

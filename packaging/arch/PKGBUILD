@@ -1,6 +1,6 @@
 # Arch package for Korogame. Build it with ../../make-arch-package.sh, from the last commit of this folder.
 pkgname=korogame
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='All your games on one screen: Windows games through Proton, console games through emulators'
 arch=(x86_64)
