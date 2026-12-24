@@ -46,6 +46,51 @@ if (w) {{ w.minimized = false; workspace.activeWindow = w; }}"
     ))
 }
 
+/// While this exists, every new window of a Windows game comes to the front, if Korogame or the game was there:
+/// KWin leaves windows that open long after the button was pressed behind. A player who went elsewhere stays there.
+pub struct Raise(String);
+impl Raise {
+    pub fn new() -> io::Result<Raise> {
+        let name = "korogame-raise".to_string(); // always the same: a new one replaces what a crash left
+        let bus = Connection::session().map_err(other)?;
+        let kwin = Proxy::new(&bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting").map_err(other)?;
+        let _: zbus::Result<bool> = kwin.call("unloadScript", &(name.as_str()));
+        let dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(env::temp_dir);
+        let file = dir.join(format!("{name}.js"));
+        fs::write(&file, format!(
+            "const game = w => w && /^steam_app_|\\.exe$/i.test(w.resourceClass), steam = w => /^steam(webhelper)?$/i.test(w.resourceClass);
+const show = w => {{
+  const now = workspace.activeWindow;
+  if (!game(w) || !w.normalWindow && !w.fullScreen || now && now.pid !== {} && !game(now) && !steam(now) && !now.desktopWindow) return;
+  w.minimized = false;
+  workspace.activeWindow = w;
+}};
+workspace.windowAdded.connect(w => {{
+  const begin = Date.now();
+  show(w);
+  w.windowClassChanged.connect(() => show(w));
+  // Full-screen games that open without being in front hide themselves at once.
+  w.minimizedChanged.connect(() => {{ if (w.minimized && Date.now() - begin < 8000) show(w); }});
+}});", std::process::id()))?;
+        let run = || -> zbus::Result<()> {
+            let id: i32 = kwin.call("loadScript", &(file.to_string_lossy().as_ref(), name.as_str()))?;
+            Proxy::new(&bus, "org.kde.KWin", OwnedObjectPath::try_from(format!("/Scripting/Script{id}"))?, "org.kde.kwin.Script")?.call::<_, _, ()>("run", &())
+        };
+        let ran = run();
+        let _ = fs::remove_file(&file);
+        ran.map_err(other)?;
+        Ok(Raise(name))
+    }
+}
+impl Drop for Raise {
+    fn drop(&mut self) {
+        let end = || -> zbus::Result<bool> { Proxy::new(&Connection::session()?, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting")?.call("unloadScript", &(self.0.as_str())) };
+        if let Err(e) = end() {
+            eprintln!("window: {e}");
+        }
+    }
+}
+
 /// The window in front as a JPEG. KWin allows this only to programs that a .desktop file names, see korogame-build.
 pub fn picture() -> io::Result<Vec<u8>> {
     let bus = Connection::session().map_err(other)?;

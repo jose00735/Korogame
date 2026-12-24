@@ -1,0 +1,15 @@
+#!/bin/bash
+# Whether Xbox controllers rumble when they connect: a setting of their driver, xpadneo, for all of them. Run as root by
+# korogame-rumble@on.service and korogame-rumble@off.service, which players may start without a password.
+set -eu
+R="${KOROGAME_TEST_ROOT:-}" # for test-bluetooth-repair.sh
+now="$R/sys/module/hid_xpadneo/parameters/ff_connect_notify" # only there while the driver is loaded
+later="$R/etc/modprobe.d/korogame-rumble.conf"
+case "${1:-}" in
+    on) rm -f "$later"; [ ! -e "$now" ] || echo 1 >"$now" ;;
+    off)
+        mkdir -p "${later%/*}"
+        printf '%s\n' "# Made by Korogame: Xbox controllers do not rumble when they connect." "options hid_xpadneo ff_connect_notify=0" >"$later"
+        [ ! -e "$now" ] || echo 0 >"$now" ;;
+    *) echo "on or off"; exit 2 ;;
+esac

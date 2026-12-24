@@ -1,6 +1,6 @@
 # Arch package for Korogame. Build it with ../../make-arch-package.sh, from the last commit of this folder.
 pkgname=korogame
-pkgver=0.5.0
+pkgver=0.6.0
 pkgrel=1
 pkgdesc='All your games on one screen: Windows games through Proton, console games through emulators'
 arch=(x86_64)
@@ -56,6 +56,8 @@ package() {
   # Wakes the Bluetooth adapter up; the player may start it without a password, and only that.
   install -Dm755 system/bluetooth-repair "$to/system/bluetooth-repair"
   install -Dm644 system/korogame-bluetooth.service "$pkgdir/usr/lib/systemd/system/korogame-bluetooth.service"
+  install -m755 system/welcome-rumble "$to/system/welcome-rumble"
+  install -m644 system/korogame-rumble@.service "$pkgdir/usr/lib/systemd/system/korogame-rumble@.service"
   install -Dm644 system/50-korogame.rules "$pkgdir/usr/share/polkit-1/rules.d/50-korogame.rules"
   install -Dm644 system/korogame-bluetooth.conf "$pkgdir/usr/lib/modprobe.d/korogame-bluetooth.conf"
   install -Dm644 -t "$pkgdir/usr/share/applications" packaging/arch/korogame.desktop packaging/arch/korogame-screen.desktop

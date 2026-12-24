@@ -4,6 +4,7 @@
 + holds a button, - lets it go. Buttons: a b x y lb rb back start guide up down left right.
 Korogame has to run with KOROGAME_PADS=KGTEST. Nothing is pressed before it has this controller for itself, and what
 it hands on to games is taken here unless --play is given: other programs of the player, such as Steam, see nothing.
+With --rumble it says that it can rumble; it never does, so only for menus.
 "<seconds>:release" stops that; the next presses wait until a game has taken Korogame's controllers for itself. Emulators do not do
 that by themselves (EVIOCGRAB, for example with an LD_PRELOAD helper), and it has to be released before the game starts."""
 import fcntl, glob, os, struct, sys, time
@@ -16,13 +17,15 @@ PRODUCT = 0x028e
 
 def device():
     fd = os.open("/dev/uinput", os.O_WRONLY)
-    for kind in (1, 3): fcntl.ioctl(fd, 0x40045564, kind)
+    rumble = "--rumble" in sys.argv
+    for kind in (1, 3) + (0x15,) * rumble: fcntl.ioctl(fd, 0x40045564, kind)
+    if rumble: fcntl.ioctl(fd, 0x4004556b, 0x50)
     for k in KEYS.values(): fcntl.ioctl(fd, 0x40045565, k)
     for axis in (0, 1, 3, 4, 2, 5, 16, 17):
         low, high = (0, 255) if axis in (2, 5) else (-1, 1) if axis > 5 else (-32768, 32767)
         fcntl.ioctl(fd, 0x40045567, axis)
         fcntl.ioctl(fd, 0x401c5504, struct.pack("Hxx6i", axis, 0, low, high, 0, 0, 0))
-    fcntl.ioctl(fd, 0x405c5503, struct.pack("4H80sI", 5, 0x045e, PRODUCT, 1, b"KGTEST pad", 0))
+    fcntl.ioctl(fd, 0x405c5503, struct.pack("4H80sI", 5, 0x045e, PRODUCT, 1, b"KGTEST pad", 16 * rumble))
     fcntl.ioctl(fd, 0x5501)
     return fd
 
@@ -47,7 +50,16 @@ def taken(path):
 def send(fd, kind, code, value):
     os.write(fd, struct.pack("qqHHi", 0, 0, kind, code, value) + struct.pack("qqHHi", 0, 0, 0, 0, 0))
 
+def player_is_there():
+    # A Korogame outside of tests takes every controller, also this one, and the player would get these presses.
+    for p in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            if open(p).read().strip() == "korogame" and b"\0KOROGAME_PADS=" not in b"\0" + open(p[:-4] + "environ", "rb").read(): return True
+        except OSError: pass
+    return False
+
 def main():
+    if player_is_there(): sys.exit("The player's own Korogame is running: it would get these presses. Not started")
     play = "--play" in sys.argv
     steps = [s.split(":") for s in sys.argv[-1].split()]
     begin, fd = time.time(), device()

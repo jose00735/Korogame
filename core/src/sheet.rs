@@ -158,6 +158,7 @@ fn pc_settings(store: &Store, g: &Game) -> Res {
         choice("works", "Does it run?", match m.works { Some(true) => "yes", Some(false) => "no", None => "" }, &[("", "Not tried yet"), ("yes", "Runs well"), ("no", "Does not run")], "Korogame remembers the settings as good, and stops warning"),
         open("log", "What happened at the last start", "The game's own log, with the known causes first"),
         file("exe", "Program", &shown, "exe", &g.path, "The file that starts the game"),
+        action("windows-settings", "Take the settings from Windows", "Graphics and the like, as you have them there. Those of here are kept beside them"),
         text("args", "Start options", &m.args.join(" "), "Added after the program, for example -windowed"),
         choice("steam", "Start through Steam", match m.steam { Some(true) => "1", Some(false) => "0", None => "" }, &[("", "When the game needs it"), ("1", "Always"), ("0", "Never")], "Steam must be installed and own the game: System > Settings > Steam"),
         choice("pause", "Pause behind the menu", match m.pause { Some(true) => "1", Some(false) => "0", None => "" }, &[("", "Automatic"), ("1", "Always"), ("0", "Never")], "The Xbox button freezes the game. Choose Never when it wakes up badly, or for online play"),
@@ -175,6 +176,7 @@ fn set_pc(store: &Store, g: &Game, key: &str, value: &str) -> io::Result<String>
     let some = || (!value.is_empty()).then(|| value.to_string());
     let mut note = "Saved";
     match key {
+        "windows-settings" => return Ok(match crate::saves::settings(store, g, true)? { 0 => "Korogame found no settings of this game in Windows".into(), 1 => "1 file brought from Windows".into(), n => format!("{n} files brought from Windows") }),
         "recommended" => {
             m.env = run::advice(store, g, &m).env;
             m.proton = None;

@@ -10,6 +10,7 @@ mod pad;
 mod session;
 mod skins;
 mod sound;
+mod vibration;
 mod wifi;
 
 use euclid::Scale;

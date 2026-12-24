@@ -133,6 +133,8 @@ struct Real {
     kind: Kind,
     ranges: HashMap<u16, Range>,
     rumbles: bool,
+    /// The player does not want it to.
+    quiet: bool,
     buttons: [bool; BUTTONS.len()],
     axes: [i32; AXES.len()],
     guide: bool,
@@ -160,6 +162,8 @@ struct Inner {
     /// Whether programs get what is pressed: only while one of them is in front.
     pass: AtomicBool,
     note: Mutex<String>,
+    /// Identities of controllers that shall not rumble.
+    quiet: Mutex<Vec<String>>,
     only: Option<String>,
 }
 #[derive(Clone)]
@@ -189,13 +193,13 @@ impl Real {
         Some(Real {
             kind: Kind { swapped: matches!(ids[1], 0x054c | 0x057e), pedals: has(&abs, 9) && has(&abs, 10) && !has(&abs, 3) },
             identity: if uniq.is_empty() { format!("{phys} {:04x}:{:04x}", ids[1], ids[2]) } else { uniq },
-            rumbles: has(&ff, FF_RUMBLE),
+            rumbles: has(&ff, FF_RUMBLE), quiet: false,
             path: path.into(), file, name, ids, ranges,
             buttons: Default::default(), axes: Default::default(), guide: false, held: Default::default(), effects: HashMap::new(),
         })
     }
     fn rumble(&mut self, id: i16, effect: &[u8; EFFECT], on: bool) {
-        if !self.rumbles {
+        if !self.rumbles || on && self.quiet {
             return;
         }
         let mut e = *effect;
@@ -362,6 +366,19 @@ impl Pads {
             });
         }
     }
+    /// These controllers do not rumble from now on, all others do.
+    pub fn quiet(&self, identities: Vec<String>) {
+        for r in self.0.players.lock().unwrap().iter_mut().filter_map(|p| p.real.as_mut()) {
+            r.quiet = identities.contains(&r.identity);
+            if r.quiet {
+                // Also what rumbles at this moment.
+                for n in r.effects.values() {
+                    write_event(&mut r.file, EV_FF, *n as u16, 0);
+                }
+            }
+        }
+        *self.0.quiet.lock().unwrap() = identities;
+    }
     /// For the screen with the players: who has which controller, and what is pressed now.
     pub fn list(&self) -> Value {
         let players = self.0.players.lock().unwrap();
@@ -371,7 +388,7 @@ impl Pads {
             if r.guide {
                 pressed.push("guide");
             }
-            Some(json!({ "player": i + 1, "name": r.name, "address": r.identity, "bluetooth": r.ids[0] == 5, "rumble": r.rumbles, "battery": battery(r), "pressed": pressed, "axes": r.axes }))
+            Some(json!({ "player": i + 1, "name": r.name, "address": r.identity, "bluetooth": r.ids[0] == 5, "rumble": r.rumbles, "quiet": r.quiet, "battery": battery(r), "pressed": pressed, "axes": r.axes }))
         }).collect();
         json!({ "pads": list, "note": *self.0.note.lock().unwrap() })
     }
@@ -387,11 +404,12 @@ impl Pads {
             let (n, name) = (p["player"].to_string(), p["name"].as_str().unwrap_or(""));
             let battery = match &p["battery"] { Value::Number(b) => format!(", battery {b}%"), Value::String(b) => format!(", battery: {}", b.to_lowercase()), _ => String::new() };
             rows.push(choice(&format!("player:{n}"), name, &n, &numbers, &format!("Connected by {}{battery}. Whoever has the new number takes this one", if p["bluetooth"] == true { "Bluetooth" } else { "cable" })));
-            if p["rumble"] == true {
+            if p["rumble"] == true && p["quiet"] != true {
                 rows.push(action(&format!("rumble:{n}"), &format!("Which one is player {n}?"), "It rumbles as often as its number"));
             }
         }
         rows.push(json!({ "kind": "tester", "label": "Test the controllers", "help": "Shows every button, stick and trigger while you press it" }));
+        rows.push(open("vibration", "Vibration", "When a controller connects, and in games for each one"));
         rows.push(open("bluetooth", "Connect a controller with Bluetooth", ""));
         let mut lines = vec![match list.len() { 0 => "No controller is connected".into(), 1 => "1 controller is connected".into(), n => format!("{n} controllers are connected") }];
         lines.push("Press any button: the number at the bottom of the screen lights up".into());
@@ -456,7 +474,8 @@ impl Pads {
             if players.iter().any(|p| p.real.as_ref().is_some_and(|r| r.path == path)) {
                 continue;
             }
-            let Some(real) = Real::open(&path, self.0.only.as_deref()) else { continue };
+            let Some(mut real) = Real::open(&path, self.0.only.as_deref()) else { continue };
+            real.quiet = self.0.quiet.lock().unwrap().contains(&real.identity);
             // The old place, else the first one nobody had, else the first empty one.
             let seat = players.iter().position(|p| p.real.is_none() && p.identity == real.identity)
                 .or_else(|| players.iter().position(|p| p.real.is_none() && p.identity.is_empty()))
@@ -522,7 +541,7 @@ fn direction(axis: usize, before: i32, now: i32) -> Option<&'static str> {
 /// `press` gets the name of each button and the player's number.
 /// only: controllers whose name begins with this. For tests, which must not take the player's.
 pub fn start(only: Option<String>, press: impl Fn(&'static str, usize) + Send + 'static) -> Pads {
-    let pads = Pads(Arc::new(Inner { players: Default::default(), pass: AtomicBool::new(false), note: Default::default(), only }));
+    let pads = Pads(Arc::new(Inner { players: Default::default(), pass: AtomicBool::new(false), note: Default::default(), quiet: Default::default(), only }));
     let me = pads.clone();
     std::thread::spawn(move || {
         let (mut tried, mut last) = (HashMap::new(), None::<Instant>);
@@ -579,6 +598,9 @@ mod tests {
             }
             panic!("no {name}");
         };
+        // The player's own Korogame takes every controller, also this one.
+        let running = fs::read_dir("/proc").unwrap().flatten().any(|p| fs::read_to_string(p.path().join("comm")).is_ok_and(|c| c.trim() == "korogame") && fs::read(p.path().join("environ")).is_ok_and(|e| !String::from_utf8_lossy(&e).contains("KOROGAME_PADS=")));
+        assert!(!running, "close Korogame first: it would get these presses");
         let mut fake = Virtual::named("KGTEST pad", "kgtest/1", 0x045e, 0x02fd).unwrap();
         let (send, got) = std::sync::mpsc::channel();
         let pads = start(Some("KGTEST".into()), move |n, p| _ = send.send((n, p)));
@@ -616,6 +638,27 @@ mod tests {
         wait();
         assert!(read_events(&mut ours).unwrap().iter().any(|e| (e.code, e.value) == (0x130, 0)));
         assert!(has(&bits(&ours, EV_KEY), GUIDE));
+        // Rumble arrives, unless this controller shall not.
+        let mut e = effect(0x8000, 0x4000, 5000);
+        e[2..4].copy_from_slice(&(-1i16).to_ne_bytes());
+        // SAFETY: a struct ff_effect.
+        assert!(unsafe { ioctl(&ours, ioc(1, b'E', 0x80, EFFECT), e.as_mut_ptr()) });
+        let id = i16::from_ne_bytes([e[2], e[3]]) as u16;
+        let mut play = |fake: &mut Virtual| {
+            write_event(&mut ours, EV_FF, id, 1);
+            for _ in 0..20 {
+                fake.requests(None);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            fake.effects.len()
+        };
+        let who = pads.list()["pads"][0]["address"].as_str().unwrap().to_string();
+        pads.quiet(vec![who.clone()]);
+        assert_eq!(play(&mut fake), 0);
+        pads.quiet(vec![]);
+        assert_eq!(play(&mut fake), 1);
+        pads.quiet(vec![who]);
+        assert!(read_events(&mut fake.file).unwrap().iter().any(|e| (e.kind, e.value) == (EV_FF, 0)));
         // Asleep: the place stays.
         drop(fake);
         wait();

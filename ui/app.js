@@ -495,7 +495,12 @@ async function play(g, { sure, spot, beside } = {}) {
     await Promise.all([api("play", { id: g.id, ...(spot && { spot: 1 }) }), new Promise(r => setTimeout(r, 1800))]);
     $("#status").words = "";
     recent = [g.id, ...recent.filter(id => id !== g.id)];
-    if (g.platform === "pc") $("#disc").className = "open"; // it has its own window
+    if (g.platform === "pc" && !await api("running", { id: g.id })) busy = false, open === g && openDisc(g); // over already
+    else if (g.platform === "pc") { // it has its own window, which comes to the front by itself
+      $("#disc").className = "open";
+      $("#status").words = "The game is starting. Its window opens in a moment";
+      actions([["Go to the game", () => api("go-on", { id: g.id }).catch(e => say(e.message))], ["Stop game", () => quit(g)], ["Back", closeDisc]]);
+    }
     else waiting = !failure;
   } catch (e) {
     sound("error");
@@ -1094,7 +1099,7 @@ function runRow(d) {
   else if (r.kind === "file") browse(r.from);
   else if (r.kind === "player") leaveSheet(showPlayer);
   else if (r.kind === "open" && /^music/.test(r.sheet)) openSheet(r.sheet, r.id, sheet);
-  else if (r.kind === "open") openSheet(r.sheet, NAMES[r.sheet] || /^(import-|pads|bluetooth|wifi|sounds|language|platforms|steam)/.test(r.sheet) ? undefined : sheet.id, sheet);
+  else if (r.kind === "open") openSheet(r.sheet, NAMES[r.sheet] || /^(import-|pads|vibration|bluetooth|wifi|sounds|language|platforms|steam)/.test(r.sheet) ? undefined : sheet.id, sheet);
   else if (r.kind === "tester") openTester();
   else if (r.kind === "text") { sheet.edit = true; keyAt = 13; drawSheet(); }
   else if (r.kind === "choice") {
@@ -1366,6 +1371,7 @@ window.korogamePc = r => {
   const g = games.find(g => g.id === r.id);
   if (guiding?.g?.id === r.id && quitting !== r.id) closeDisc();
   if (waits.some(p => p.id === r.id)) { waits = waits.filter(p => p.id !== r.id); if (open === g) openDisc(g); drawHome(); }
+  else if (g && open === g && !busy) openDisc(g); // no longer "Go to the game"
   if (quitting === r.id) { quitting = ""; return; } // the player ended it
   if (!g || (r.seconds > 90 && !r.text.length)) return;
   const what = r.seconds > 90 ? "" : `${g.title} ended after ${r.seconds} seconds. `;

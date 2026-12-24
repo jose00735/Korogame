@@ -1,7 +1,9 @@
-// The player who sits at this computer may let Korogame wake the Bluetooth adapter up, without a password.
-// It is this one service and nothing else: it takes no input, see bluetooth-repair.
+// The player who sits at this computer may let Korogame wake the Bluetooth adapter up, and choose whether controllers
+// rumble when they connect, without a password. It is these services and nothing else: they take no input, see
+// bluetooth-repair and welcome-rumble.
 polkit.addRule(function(action, subject) {
-    if (action.id == "org.freedesktop.systemd1.manage-units" && action.lookup("unit") == "korogame-bluetooth.service" &&
+    var units = ["korogame-bluetooth.service", "korogame-rumble@on.service", "korogame-rumble@off.service"];
+    if (action.id == "org.freedesktop.systemd1.manage-units" && units.indexOf(action.lookup("unit")) >= 0 &&
         action.lookup("verb") == "start" && subject.local && subject.active) {
         return polkit.Result.YES;
     }

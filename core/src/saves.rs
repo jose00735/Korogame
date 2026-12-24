@@ -78,15 +78,15 @@ fn fits(name: &str, entry: &[&str], game: &Game, steam: Option<u32>, title: &str
     }
     if best == 0 && plain(name) == plain(title) { 2 } else { best }
 }
-/// The saved games of one entry: no settings, and only what the Windows version writes.
-fn places(entry: &[&str]) -> Vec<Place> {
+/// The saved games of one entry, or only its settings, and only what the Windows version writes.
+fn places(entry: &[&str], settings: bool) -> Vec<Place> {
     let mut out: Vec<Place> = vec![];
-    let (mut files, mut path, mut save, mut windows, mut os) = (false, None::<String>, false, false, false);
-    let mut end = |path: &mut Option<String>, save: &mut bool, windows: &mut bool, os: &mut bool| {
-        if let Some(p) = path.take().filter(|_| *save && (*windows || !*os)) {
+    let (mut files, mut path, mut save, mut windows, mut os) = (false, None::<String>, (false, false), false, false);
+    let mut end = |path: &mut Option<String>, save: &mut (bool, bool), windows: &mut bool, os: &mut bool| {
+        if let Some(p) = path.take().filter(|_| *save == (!settings, settings) || !settings && save.0).filter(|_| *windows || !*os) {
             out.extend(place(&p).filter(|p| !p.1.is_empty()));
         }
-        (*save, *windows, *os) = (false, false, false);
+        (*save, *windows, *os) = ((false, false), false, false);
     };
     for l in entry {
         let (deep, t) = (l.len() - l.trim_start().len(), l.trim());
@@ -97,7 +97,8 @@ fn places(entry: &[&str]) -> Vec<Place> {
             end(&mut path, &mut save, &mut windows, &mut os);
             path = Some(yaml_text(t.trim_end_matches("{}").trim_end().trim_end_matches(':')));
         } else if files {
-            save |= t == "- save";
+            save.0 |= t == "- save";
+            save.1 |= t == "- config";
             if let Some(o) = t.trim_start_matches("- ").strip_prefix("os: ") {
                 os = true;
                 windows |= o == "windows";
@@ -145,9 +146,9 @@ fn own(game: &Game) -> Vec<Place> {
 /// The places of all these games in one reading of the list.
 pub fn find(store: &Store, games: &[&Game]) -> io::Result<HashMap<String, Vec<Place>>> {
     let text = list(store)?;
-    Ok(find_in(&text, &games.iter().map(|g| (*g, store.meta(&g.id))).map(|(g, m)| (g, m.steam_id.or(g.id.strip_prefix("steam-").and_then(|n| n.parse().ok())), m.title.unwrap_or(g.title.clone()))).collect::<Vec<_>>()))
+    Ok(find_in(&text, false, &games.iter().map(|g| (*g, store.meta(&g.id))).map(|(g, m)| (g, m.steam_id.or(g.id.strip_prefix("steam-").and_then(|n| n.parse().ok())), m.title.unwrap_or(g.title.clone()))).collect::<Vec<_>>()))
 }
-fn find_in(text: &str, games: &[(&Game, Option<u32>, String)]) -> HashMap<String, Vec<Place>> {
+fn find_in(text: &str, settings: bool, games: &[(&Game, Option<u32>, String)]) -> HashMap<String, Vec<Place>> {
     let mut best: HashMap<&str, (u8, Vec<Place>)> = HashMap::new();
     // Quick tests first: 50,000 games are in there.
     let numbers: BTreeSet<String> = games.iter().filter_map(|g| g.1.map(|n| n.to_string()).or(g.0.id.strip_prefix("gog-").map(Into::into))).chain(games.iter().filter_map(|g| g.0.id.strip_prefix("gog-").map(Into::into))).collect();
@@ -161,7 +162,7 @@ fn find_in(text: &str, games: &[(&Game, Option<u32>, String)]) -> HashMap<String
         for (g, steam, title) in games {
             let sure = fits(&name, entry, g, *steam, title);
             if sure > best.get(g.id.as_str()).map_or(0, |b| b.0) {
-                best.insert(&g.id, (sure, places(entry)));
+                best.insert(&g.id, (sure, places(entry, settings)));
             }
         }
     };
@@ -177,7 +178,9 @@ fn find_in(text: &str, games: &[(&Game, Option<u32>, String)]) -> HashMap<String
     look(name, &entry);
     games.iter().map(|(g, ..)| {
         let mut p = best.remove(g.id.as_str()).map(|b| b.1).unwrap_or_default();
-        p.extend(own(g));
+        if !settings {
+            p.extend(own(g));
+        }
         (g.id.clone(), p)
     }).collect()
 }
@@ -455,6 +458,74 @@ pub fn take(store: &Store, game: &Game) -> io::Result<usize> {
     remember(store, &game.id, last)?;
     Ok(n)
 }
+// ---- settings from Windows
+/// Games choose low graphics when they meet a computer for the first time, and Proton looks like a new one to them.
+/// So the settings the player has in Windows come along, once for each game. Later changes are left alone.
+/// What was here stays beside it as *.before-korogame.
+pub fn settings(store: &Store, game: &Game, again: bool) -> io::Result<usize> {
+    let Windows::Open { at, .. } = windows() else { return if again { err("the Windows partition is not open") } else { Ok(0) } };
+    settings_from(store, game, &at, again, || {
+        let (m, text) = (store.meta(&game.id), list(store)?);
+        let steam = m.steam_id.or(game.id.strip_prefix("steam-").and_then(|n| n.parse().ok()));
+        Ok(find_in(&text, true, &[(game, steam, m.title.unwrap_or(game.title.clone()))]).remove(&game.id).unwrap_or_default())
+    })
+}
+fn settings_from(store: &Store, game: &Game, windows: &Path, again: bool, places: impl FnOnce() -> io::Result<Vec<Place>>) -> io::Result<usize> {
+    let file = store.data.join("windows-settings.json");
+    let mut done: BTreeSet<String> = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if done.contains(&game.id) && !again {
+        return Ok(0);
+    }
+    closed(store, &[game])?;
+    // Not the shops' folders: those programs look after them.
+    let places: Vec<Place> = places()?.into_iter().filter(|p| ["Documents", "User", "Public", "ProgramData"].contains(&p.0)).collect();
+    let from: Found = in_windows(windows, &places).into_iter().filter(|(_, (f, _))| fs::metadata(f).is_ok_and(|m| m.len() < 4 << 20)).collect();
+    let (side, mut n, mut later) = (here(store, game), 0, false);
+    if !from.is_empty() {
+        prepare(store, game)?;
+    }
+    for ((root, path), (file, _)) in &from {
+        let Some(to) = target(&side, root, path) else { continue };
+        let new = match same_card(&fs::read(file)?, fs::read(&to).ok().as_deref()) {
+            Some(new) => new,
+            None => {
+                later = true; // the game has to write its own first
+                continue;
+            }
+        };
+        fs::create_dir_all(to.parent().unwrap())?;
+        let beside = |end: &str| {
+            let mut name = to.file_name().unwrap().to_os_string();
+            name.push(end);
+            to.with_file_name(name)
+        };
+        if to.is_file() && !beside(".before-korogame").exists() {
+            copy(&to, &beside(".before-korogame"))?;
+        }
+        fs::write(beside(".korogame-new"), new)?;
+        fs::rename(beside(".korogame-new"), &to)?;
+        n += 1;
+    }
+    if n > 0 && !later {
+        done.insert(game.id.clone());
+        fs::write(file, serde_json::to_vec_pretty(&done)?)?;
+    }
+    Ok(n)
+}
+/// Rockstar's games throw settings away that were made for a graphics card with another name, and the same card has
+/// another one in Linux. None: its name here is not known yet.
+fn same_card(windows: &[u8], here: Option<&[u8]>) -> Option<Vec<u8>> {
+    let (open, close) = (&b"<VideoCardDescription>"[..], &b"</VideoCardDescription>"[..]);
+    let find = |t: &[u8]| {
+        let a = t.windows(open.len()).position(|w| w == open)? + open.len();
+        Some((a, a + t[a..].windows(close.len()).position(|w| w == close)?))
+    };
+    let Some((a, b)) = find(windows) else { return Some(windows.into()) };
+    let here = here?;
+    let (c, d) = find(here)?;
+    Some([&windows[..a], &here[c..d], &windows[b..]].concat())
+}
+
 /// Proton must make a new environment itself: it takes a half-made one for complete.
 fn prepare(store: &Store, game: &Game) -> io::Result<()> {
     let p = run::prefix(store, &game.id);
@@ -781,15 +852,41 @@ mod tests {
     #[test]
     fn reads_the_list() {
         let g = game("steam-42", "Quest HD", Platform::Pc, Path::new("/g"));
-        let p = find_in(LIST, &[(&g, Some(42), "Quest HD".into())]);
+        let p = find_in(LIST, false, &[(&g, Some(42), "Quest HD".into())]);
         assert_eq!(p["steam-42"], [("Documents", "Quest/*".to_string()), ("Game folder", "slots/*.sav".into())]);
         let by_name = game("pc-x", "quest", Platform::Pc, Path::new("/g"));
-        assert_eq!(find_in(LIST, &[(&by_name, None, "quest".into())])["pc-x"].len(), 2);
-        assert!(find_in(LIST, &[(&by_name, Some(1), "Nothing".into())])["pc-x"].is_empty());
+        assert_eq!(find_in(LIST, false, &[(&by_name, None, "quest".into())])["pc-x"].len(), 2);
+        assert!(find_in(LIST, false, &[(&by_name, Some(1), "Nothing".into())])["pc-x"].is_empty());
     }
     fn put(p: PathBuf, t: &str) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, t).unwrap();
+    }
+    #[test]
+    fn settings_once() {
+        let dir = std::env::temp_dir().join(format!("korogame-settings-{}", std::process::id()));
+        let s = Store { fs: dir.clone(), data: dir.join("data") };
+        let g = game("pc-v", "V", Platform::Pc, &dir.join("v"));
+        let entry = ["  files:", "    \"<winDocuments>/V/settings.xml\":", "      tags:", "        - config", "    \"<winDocuments>/V/slots\":", "      tags:", "        - config", "        - save"];
+        assert_eq!(places(&entry, true), [("Documents", "V/settings.xml".to_string())]);
+        assert_eq!(places(&entry, false), [("Documents", "V/slots".to_string())]);
+        let xml = |q: &str, card: &str| format!("<Q>{q}</Q><VideoCardDescription>{card}</VideoCardDescription>");
+        let (windows, user) = (dir.join("win"), run::prefix(&s, "pc-v").join("drive_c/users/steamuser"));
+        put(windows.join("Users/Me/Documents/V/settings.xml"), &xml("high", "AMD Radeon RX 6800 XT"));
+        put(run::prefix(&s, "pc-v").join("system.reg"), "");
+        let bring = |again| settings_from(&s, &g, &windows, again, || Ok(places(&entry, true))).unwrap();
+        assert_eq!(settings_from(&s, &g, &windows, false, || Ok(vec![])).unwrap(), 0); // nothing found: asked again next time
+        assert_eq!(bring(false), 0); // how the card is called here is not known yet
+        put(user.join("Documents/V/settings.xml"), &xml("low", "Radeon"));
+        assert_eq!(bring(false), 1);
+        let now = || fs::read_to_string(user.join("Documents/V/settings.xml")).unwrap();
+        assert_eq!(now(), xml("high", "Radeon"));
+        assert_eq!(fs::read_to_string(user.join("Documents/V/settings.xml.before-korogame")).unwrap(), xml("low", "Radeon"));
+        put(user.join("Documents/V/settings.xml"), &xml("mine", "Radeon"));
+        assert_eq!(bring(false), 0);
+        assert_eq!(now(), xml("mine", "Radeon"));
+        assert_eq!(bring(true), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn packs_and_brings_back() {

@@ -1,0 +1,11 @@
+[Unit]
+Description=Korogame: rumble when a controller connects: %i
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/korogame/system/welcome-rumble %i
+TimeoutStartSec=10
+PrivateNetwork=yes
+ProtectHome=yes
+PrivateTmp=yes

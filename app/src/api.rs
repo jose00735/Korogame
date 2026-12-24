@@ -1,5 +1,5 @@
 //! Answers the interface: its own files, covers, the library and starting games.
-use crate::{Event, HOME, bluetooth::Bluetooth, desktop, music::{self, Music}, pad::Pads, skins, sound, wifi::Wifi, builder::Builder, display::Formats, session::Session};
+use crate::{Event, HOME, bluetooth::Bluetooth, desktop, music::{self, Music}, pad::Pads, skins, sound, vibration, wifi::Wifi, builder::Builder, display::Formats, session::Session};
 use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE};
 use korogame_core::{Game, Platform, console, online, run, saves, sheet, steam, store::Store, ubisoft};
 use serde_json::{Value, json};
@@ -61,6 +61,8 @@ struct Shared {
     consoles: Mutex<Vec<Running>>,
     /// Windows games that run now, newest last.
     pc: Mutex<Vec<Game>>,
+    /// Brings their windows to the front while they start and run, but not while the player is in the menu.
+    raise: Mutex<Option<desktop::Raise>>,
     /// Those behind the menu, and whether they are frozen.
     held: Mutex<Vec<(Game, bool)>>,
     /// The last pictures of paused games, shown behind the menu, with their numbers; and how many there were.
@@ -74,13 +76,17 @@ struct Shared {
 
 impl Api {
     pub fn new(proxy: EventLoopProxy<Event>, formats: Formats, pads: Pads) -> io::Result<Api> {
-        let shared = Shared { store: Store::open()?, pads: pads.clone(), bluetooth: Default::default(), wifi: Default::default(), proxy, formats, size: Mutex::default(), starting: AtomicBool::new(false), consoles: Mutex::default(), music: Music::default(), pc: Mutex::default(), held: Mutex::default(), still: Mutex::default(), drawn: Default::default(), progress: Mutex::default(), builder: Builder::default(), sounds: Default::default() };
+        let shared = Shared { store: Store::open()?, pads: pads.clone(), bluetooth: Default::default(), wifi: Default::default(), proxy, formats, size: Mutex::default(), starting: AtomicBool::new(false), consoles: Mutex::default(), raise: Mutex::default(), music: Music::default(), pc: Mutex::default(), held: Mutex::default(), still: Mutex::default(), drawn: Default::default(), progress: Mutex::default(), builder: Builder::default(), sounds: Default::default() };
         run::thaw_all(&shared.store);
+        pads.quiet(shared.store.ui().no_rumble);
         shared.bluetooth.watch();
         if shared.store.ui().steam && steam::installed() && !steam::status().running {
             let _ = steam::open(true).inspect_err(|e| eprintln!("Steam: {e}"));
         }
-        Ok(Api { pads, shared: Arc::new(shared), waiting: RefCell::default(), next: Cell::new(0) })
+        let shared = Arc::new(shared);
+        let s = shared.clone();
+        std::thread::spawn(move || run::warm(&s.store, || s.pc.lock().unwrap().is_empty() && s.consoles.lock().unwrap().is_empty() && !s.starting.load(Ordering::Relaxed)));
+        Ok(Api { pads, shared, waiting: RefCell::default(), next: Cell::new(0) })
     }
     pub fn set_size(&self, size: (u32, u32)) {
         *self.shared.size.lock().unwrap() = size;
@@ -88,19 +94,21 @@ impl Api {
     /// Before Korogame closes.
     pub fn leave(&self) {
         self.shared.builder.stop();
+        self.shared.raise.lock().unwrap().take();
         run::thaw_all(&self.shared.store);
     }
     pub fn has_pc(&self) -> bool {
         !self.shared.pc.lock().unwrap().is_empty()
     }
     pub fn pc_ended(&self, id: &str) {
-        self.shared.pc.lock().unwrap().retain(|g| g.id != id);
+        self.shared.pc_gone(id);
         self.shared.held.lock().unwrap().retain(|h| h.0.id != id);
     }
     /// The Xbox button in a Windows game: Korogame comes to the front and the game stops.
     pub fn standby(&self) {
         let s = self.shared.clone();
         std::thread::spawn(move || {
+            s.raise.lock().unwrap().take();
             let pc = s.pc.lock().unwrap().clone();
             // The newest that is not paused already.
             let game = {
@@ -241,12 +249,55 @@ impl Shared {
         let drawn = self.drawn.0.lock().unwrap();
         let _ = self.drawn.1.wait_timeout_while(drawn, std::time::Duration::from_millis(700), |d| *d < n);
     }
+    fn raise(&self) {
+        let mut raise = self.raise.lock().unwrap();
+        if raise.is_none() {
+            *raise = desktop::Raise::new().inspect_err(|e| eprintln!("window: {e}")).ok();
+        }
+    }
+    fn pc_gone(&self, id: &str) {
+        let mut pc = self.pc.lock().unwrap();
+        pc.retain(|g| g.id != id);
+        if pc.is_empty() {
+            self.raise.lock().unwrap().take();
+        }
+    }
+    /// Starts a Windows game. It counts as running from the first moment: two copies in one environment break each other.
+    fn play_pc(&self, g: &Game) -> io::Result<()> {
+        {
+            let mut pc = self.pc.lock().unwrap();
+            if pc.iter().any(|p| p.id == g.id) {
+                return Err(io::Error::other("this game is starting already: its window opens in a moment"));
+            }
+            pc.push(g.clone());
+        }
+        let (store, meta) = (&self.store, self.store.meta(&g.id));
+        let say = |t: String| *self.progress.lock().unwrap() = t;
+        let start = || {
+            if !run::running(store, &g.id) {
+                say("Bringing your settings from Windows".into());
+                // A game with its own settings is better than none.
+                let _ = saves::settings(store, g, false).inspect_err(|e| eprintln!("settings of {}: {e}", g.id));
+                say(String::new());
+            }
+            ubisoft::prepare(store, g, &meta, &say)?;
+            self.raise();
+            run::start(store, g, &meta)
+        };
+        let child = start().inspect_err(|_| self.pc_gone(&g.id))?;
+        let (store, g, proxy) = (Store { fs: store.fs.clone(), data: store.data.clone() }, g.clone(), self.proxy.clone());
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(Event::Pc(json!(run::watch(&store, &g, child))));
+        });
+        Ok(())
+    }
     /// Lets a Windows game go on and shows it.
     fn go_on(&self, id: &str) -> io::Result<()> {
         self.held.lock().unwrap().retain(|h| h.0.id != id);
         // The one that has the screen is the last: the Xbox button pauses that one.
         self.pc.lock().unwrap().sort_by_key(|g| g.id == id);
         let _ = run::freeze(&self.store, id, false); // it may not have been frozen
+        self.raise();
         desktop::front(&run::numbers(&self.store, id), true)
     }
 }
@@ -398,7 +449,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
                 Ok(v)
             }
         },
-        "api/running" => game().map(|g| json!(g.platform == Platform::Pc && run::running(store, &g.id))),
+        "api/running" => game().map(|g| json!(g.platform == Platform::Pc && (s.pc.lock().unwrap().iter().any(|p| p.id == g.id) || run::running(store, &g.id)))),
         "api/games-running" => Ok(json!(running_games(s))),
         "api/sheet" if arg("sheet") == "running" => Ok(running_sheet(s)),
         "api/drawn" => {
@@ -450,6 +501,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
         // Everybody's buttons, for the numbers at the bottom and the test.
         "api/pads" => Ok(s.pads.list()),
         "api/sheet" if arg("sheet") == "pads" => Ok(s.pads.sheet()),
+        "api/sheet" if arg("sheet") == "vibration" => Ok(vibration::sheet(&s.pads)),
         "api/sheet" if arg("sheet") == "bluetooth" => Ok(s.bluetooth.sheet()),
         "api/sheet" if arg("sheet") == "general" => Ok(general()),
         "api/set" if arg("sheet") == "general" => {
@@ -469,10 +521,11 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
             s.sounds.forget();
             Ok(json!({ "note": "The sounds are as they were at the start", "sheet": sheet::show(store, "sounds", None)? }))
         }),
-        "api/set" if ["pads", "bluetooth", "wifi"].contains(&arg("sheet")) => {
+        "api/set" if ["pads", "vibration", "bluetooth", "wifi"].contains(&arg("sheet")) => {
             let (key, value) = (arg("key"), arg("value"));
             match arg("sheet") {
                 "pads" => s.pads.set(key, value).map(|n| (n, s.pads.sheet())),
+                "vibration" => vibration::set(store, &s.pads, key, value).map(|n| (n, vibration::sheet(&s.pads))),
                 "wifi" => s.wifi.set(key, value).map(|n| (n, s.wifi.sheet())),
                 _ => s.bluetooth.set(key, value).map(|n| (n, s.bluetooth.sheet())),
             }.map(|(note, sheet)| json!({ "note": note, "sheet": sheet }))
@@ -490,14 +543,7 @@ fn answer(s: &Shared, path: &str, query: &HashMap<String, String>) -> Reply {
         }
         "api/browse" => sheet::browse(arg("mode"), arg("dir")),
         "api/play" => game().and_then(|g| match g.platform {
-            Platform::Pc => ubisoft::prepare(store, &g, &store.meta(&g.id), &|t| *s.progress.lock().unwrap() = t).and_then(|()| run::start(store, &g, &store.meta(&g.id))).map(|child| {
-                s.pc.lock().unwrap().push(g.clone());
-                let (store, g, proxy) = (Store { fs: store.fs.clone(), data: store.data.clone() }, g.clone(), s.proxy.clone());
-                std::thread::spawn(move || {
-                    let _ = proxy.send_event(Event::Pc(json!(run::watch(&store, &g, child))));
-                });
-                json!({})
-            }),
+            Platform::Pc => s.play_pc(&g).map(|()| json!({})),
             _ => play_console(s, &g, query.contains_key("spot")),
         }.inspect(|_| {
             s.progress.lock().unwrap().clear();

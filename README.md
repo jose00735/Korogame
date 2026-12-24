@@ -69,6 +69,9 @@ Korogame takes every controller for itself and gives games its own ones, one for
 
 The numbers at the bottom right are the players; each lights up while that controller is used. **System > Controllers** changes the order, lets a controller rumble, and has a test that shows every button, stick and trigger. A controller that falls asleep keeps its number.
 
+- **Settings from Windows**: the first time a PC game starts, its graphics settings come along from the Windows partition when it is open. Later changes are left alone. *Proton settings > Take the settings from Windows* does it again; what was here stays beside it as `*.before-korogame`.
+**Vibration** (Xbox button > settings > Controllers, or *System > Controllers*) switches it off for single controllers; Korogame remembers them by their address. *Vibrate when a controller connects* is a setting of the driver xpadneo for all Xbox controllers over Bluetooth (`ff_connect_notify`). Only root may change that, so `system/welcome-rumble` does it: two services without any other input, which the player may start without a password.
+
 **System > Bluetooth** finds (when you ask it to), pairs, connects and forgets controllers, and **System > Wi-Fi** does the same with networks, both without a desktop. They talk to BlueZ and NetworkManager, which have to be installed; neither menu ever asks for a password of the system. Wi-Fi passwords are kept only by NetworkManager. Networks that ask for a user name are not supported. Text is written with the controller on a keyboard on the screen.
 
 The Bluetooth menu has a part for each kind of device: controllers, speakers and headphones, keyboards and mice, and the rest. Korogame recognises them by what they say about themselves (device class, appearance, services) and by their name. Other people's phones and televisions only show up after *Search for all devices*. **Add a speaker or headphones** connects the first new one in pairing mode, and the sound moves there.
@@ -153,7 +156,7 @@ The engine and the pictures come from [Kororythm](https://github.com/jose00735/K
 | `pcsx2/frontend/` | what gets added to PCSX2: one folder and one line in its CMakeLists. `pcsx2/patches/*.patch` are applied too, if there are any |
 | `emulators/` | the same for the other emulators; `emulators/common/korogame.h` is how they talk to Korogame |
 | `music/` | the music player around Kororythm's engine |
-| `system/` | the Bluetooth repair service, its polkit rule and its test |
+| `system/` | the services for Bluetooth and for the vibration at the connection, their polkit rule and their test |
 | `tools/words.js` | lists texts without a Spanish translation in `ui/es.js` |
 | `tools/controller.py` | a pretended controller for those tests |
 | `tools/nested.sh` | tests in an invisible desktop; `KG_SOUND=1` also records the sound, `KG_STRICT=1` uses the real rules for screenshots |

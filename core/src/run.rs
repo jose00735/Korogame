@@ -51,6 +51,26 @@ fn logging(c: &mut Command, meta: &Meta) {
         .env("DXVK_LOG_LEVEL", "info")
         .env("VKD3D_DEBUG", "warn");
 }
+/// Proton looks for newer upscaler files in the internet at every start, even when none are used: up to ten seconds
+/// on a slow connection. Only for games whose player chose one.
+fn no_waiting(c: &mut Command, meta: &Meta) {
+    let words = ["DLSS", "STREAMLINE", "XESS", "FSR4", "FFX", "MLFG", "OPTISCALER"];
+    if !meta.env.keys().any(|k| words.iter().any(|w| k.contains(w))) {
+        c.env("PROTONFIXES_DISABLE_UPSCALERS", "1").env("FSR4_UPGRADE", "0").env("MLFG_UPGRADE", "0");
+    }
+}
+/// umu asks for a newer runtime at every start and waits for the answer. Once a week is enough.
+fn runtime_is_fresh(store: &Store) -> bool {
+    let data = store.fs.join("umu/data");
+    // umu's own mark of a complete download. Without it, it must be able to download.
+    let Some(mark) = fs::read_dir(data.join("umu")).into_iter().flatten().flatten().map(|d| d.path().join(".installed.ok")).find(|m| m.is_file()) else { return false };
+    let stamp = data.join("korogame-asked");
+    let fresh = [&mark, &stamp].iter().any(|f| fs::metadata(f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a < Duration::from_secs(7 * 86400)));
+    if !fresh {
+        let _ = fs::write(stamp, "");
+    }
+    fresh
+}
 /// Proton the way Steam itself starts it: umu would cut the connection to the Steam program.
 fn proton_with_steam(store: &Store, game: &Game, meta: &Meta) -> io::Result<Command> {
     let prefix = prefix(store, &game.id);
@@ -78,6 +98,7 @@ fn proton_with_steam(store: &Store, game: &Game, meta: &Meta) -> io::Result<Comm
         .env("SteamAppId", &id)
         .env("SteamGameId", &id);
     logging(&mut c, meta);
+    no_waiting(&mut c, meta);
     c.env("W_CACHE", crate::ubisoft::downloads(store));
     c.envs(automatic(game, meta)).envs(&meta.env);
     Ok(c)
@@ -96,6 +117,29 @@ fn processes(store: &Store, id: &str) -> Vec<(i32, String)> {
         let env = fs::read(d.path().join("environ")).ok()?;
         env.split(|b| *b == 0).any(mine).then(|| (pid, fs::read_to_string(d.path().join("comm")).unwrap_or_default().trim().to_string()))
     }).collect()
+}
+/// Reads what every Windows game needs from the disk before one is started: slow on a hard disk.
+/// `go_on` is asked all the time: a game that starts needs the disk for itself.
+pub fn warm(store: &Store, go_on: impl Fn() -> bool) {
+    let proton = store.fs.join("proton/current/files");
+    let mut dirs: Vec<PathBuf> = ["lib/wine/x86_64-windows", "lib/wine/i386-windows", "lib/wine/i386-unix", "lib/wine/x86_64-unix", "lib/wine/dxvk", "lib/wine/vkd3d-proton", "bin"].iter().map(|d| proton.join(d)).collect();
+    dirs.extend(fs::read_dir(store.fs.join("umu/data/umu")).into_iter().flatten().flatten().map(|d| d.path()).filter(|d| d.join("_v2-entry-point").is_file()));
+    let (mut buffer, mut left) = (vec![0u8; 1 << 20], 2u64 << 30);
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            let Ok(kind) = e.file_type() else { continue }; // links are not followed
+            if kind.is_dir() {
+                dirs.push(e.path());
+            } else if kind.is_file() && let Ok(mut f) = fs::File::open(e.path()) {
+                while let Ok(n @ 1..) = io::Read::read(&mut f, &mut buffer) {
+                    left = left.saturating_sub(n as u64);
+                    if left == 0 || !go_on() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 /// What these programs have in memory, in bytes.
 pub fn memory(pids: impl IntoIterator<Item = i32>) -> u64 {
@@ -138,7 +182,11 @@ fn proton(store: &Store, game: &Game, meta: &Meta) -> io::Result<Command> {
         .env("STORE", if meta.steam_id.is_some() { "steam" } else { "none" })
         // umu's runtime is large: keep it off the system partition.
         .env("XDG_DATA_HOME", store.fs.join("umu/data"));
+    if runtime_is_fresh(store) {
+        c.env("UMU_HTTP_TIMEOUT", "0.05").env("UMU_HTTP_RETRIES", "0"); // it has no switch that saves the question itself
+    }
     logging(&mut c, meta);
+    no_waiting(&mut c, meta);
     c.env("W_CACHE", crate::ubisoft::downloads(store));
     c.envs(automatic(game, meta)).envs(&meta.env);
     Ok(c)

@@ -77,6 +77,8 @@ pub struct Ui {
     pub lang: Option<String>,
     /// The picture of the music player.
     pub visual: Option<String>,
+    /// Addresses of controllers that do not rumble in games.
+    pub no_rumble: Vec<String>,
 }
 
 pub struct Store {

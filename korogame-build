@@ -544,7 +544,7 @@ cmd_bluetooth() {
     [ ! -f /usr/lib/systemd/system/korogame-bluetooth.service ] || packaged=1
     if [ "${1:-}" = remove ]; then
         ask "Remove Korogame's Bluetooth settings from this system?" || die "nothing was changed"
-        sudo rm -f "$UNITS/korogame-bluetooth.service" "$SYS/bluetooth-repair" /etc/polkit-1/rules.d/50-korogame.rules /etc/modprobe.d/korogame-bluetooth.conf
+        sudo rm -f "$UNITS"/korogame-{bluetooth,rumble@}.service "$SYS"/{bluetooth-repair,welcome-rumble} /etc/polkit-1/rules.d/50-korogame.rules /etc/modprobe.d/korogame-{bluetooth,rumble}.conf
         [ ! -f "$c.before-korogame" ] || sudo mv "$c.before-korogame" "$c"
         sudo systemctl daemon-reload
         say "Removed. From the next start of the computer Bluetooth is as it was"
@@ -553,10 +553,12 @@ cmd_bluetooth() {
     d="$(mktemp -d)"
     if [ -z "$packaged" ]; then
         files="  $SYS/bluetooth-repair and $UNITS/korogame-bluetooth.service  (wake the adapter up when it stops answering)
-  /etc/polkit-1/rules.d/50-korogame.rules  (Korogame may start that one service without a password)
+  $SYS/welcome-rumble and $UNITS/korogame-rumble@.service  (whether controllers vibrate when they connect)
+  /etc/polkit-1/rules.d/50-korogame.rules  (Korogame may start these services without a password)
   /etc/modprobe.d/korogame-bluetooth.conf  (the adapter does not sleep to save power)
 "
         sed "s|/usr/lib/korogame/system/|$SYS/|" "$ROOT/system/korogame-bluetooth.service" >"$d/unit"
+        sed "s|/usr/lib/korogame/system/|$SYS/|" "$ROOT/system/korogame-rumble@.service" >"$d/rumble"
     fi
     echo "This makes Bluetooth in Korogame work without passwords:"
     printf '%s' "${files:-}"
@@ -570,6 +572,8 @@ cmd_bluetooth() {
     if [ -z "$packaged" ]; then
         sudo install -Dm755 "$ROOT/system/bluetooth-repair" "$SYS/bluetooth-repair"
         sudo install -Dm644 "$d/unit" "$UNITS/korogame-bluetooth.service"
+        sudo install -Dm755 "$ROOT/system/welcome-rumble" "$SYS/welcome-rumble"
+        sudo install -Dm644 "$d/rumble" "$UNITS/korogame-rumble@.service"
         sudo install -Dm644 "$ROOT/system/50-korogame.rules" /etc/polkit-1/rules.d/50-korogame.rules
         sudo install -Dm644 "$ROOT/system/korogame-bluetooth.conf" /etc/modprobe.d/korogame-bluetooth.conf
     fi

@@ -9,5 +9,6 @@ pre_remove() {
   fi
 }
 post_remove() {
+  rm -f /etc/modprobe.d/korogame-rumble.conf
   echo "Your games, saves and settings are still in the folder you chose (~/.config/korogame/folder)."
 }

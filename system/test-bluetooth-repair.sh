@@ -23,3 +23,11 @@ echo e0 >bDeviceClass; echo 01 >bDeviceSubClass; echo 01 >bDeviceProtocol; echo 
 run || fail "with an adapter"; grep -q 'systemctl restart bluetooth.service' "$T/out" || fail "Bluetooth starts again"
 grep -q 'authorized: 0' "$T/out" && [ ! -s "$T/sys/bus/pci/drivers/xhci_hcd/unbind" ] || fail "only the adapter is touched"
 echo "bluetooth-repair: all good"
+P="$T/sys/module/hid_xpadneo/parameters/ff_connect_notify"; C="$T/etc/modprobe.d/korogame-rumble.conf"
+rumble() { KOROGAME_TEST_ROOT="$T" bash "$here/welcome-rumble" "$@" >"$T/out" 2>&1; }
+rumble off || fail "without the driver"; grep -q '^options hid_xpadneo ff_connect_notify=0$' "$C" || fail "kept for the next start"
+[ ! -e "$P" ] || fail "nothing is made up"
+mkdir -p "${P%/*}"; echo Y >"$P"; rumble off; [ "$(cat "$P")" = 0 ] || fail "off at once"
+rumble on; [ "$(cat "$P")" = 1 ] && [ ! -e "$C" ] || fail "on again"
+rumble ../x && fail "only on and off"; rumble && fail "never without a word"
+echo "welcome-rumble: all good"
